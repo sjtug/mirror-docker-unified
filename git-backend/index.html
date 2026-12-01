@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Git 镜像仓库使用指南 · SJTUG 软件源镜像服务</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #b91c1c;
+        --accent-soft: rgba(185, 28, 28, 0.08);
+        --code-bg: #f1f5f9;
+        --btn-bg: #0f172a;
+        --btn-fg: #ffffff;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0b1120;
+          --panel: #111827;
+          --border: #1f2937;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --accent: #f87171;
+          --accent-soft: rgba(248, 113, 113, 0.12);
+          --code-bg: #1e293b;
+          --btn-bg: #e2e8f0;
+          --btn-fg: #0f172a;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC",
+          "PingFang SC", "Hiragino Sans GB", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+        padding: 2.5rem 1rem;
+      }
+
+      main {
+        max-width: 48rem;
+        margin: 0 auto;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 2rem;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+      }
+
+      .badge {
+        display: inline-block;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: var(--accent);
+        background: var(--accent-soft);
+        padding: 0.2rem 0.65rem;
+        border-radius: 999px;
+        margin-bottom: 0.75rem;
+      }
+
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: clamp(1.35rem, 3vw, 1.75rem);
+        font-weight: 600;
+        word-break: break-all;
+      }
+
+      p {
+        margin: 0.5rem 0 1rem;
+        color: var(--muted);
+      }
+
+      h2 {
+        margin: 1.5rem 0 0.5rem;
+        font-size: 1rem;
+        font-weight: 600;
+      }
+
+      .cmd-box {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        background: var(--code-bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.65rem 0.85rem;
+        margin: 0.5rem 0;
+      }
+
+      .cmd-box code {
+        flex: 1;
+        font-family:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.9rem;
+        overflow-x: auto;
+        white-space: pre;
+      }
+
+      button.copy-btn {
+        flex-shrink: 0;
+        cursor: pointer;
+        border: none;
+        border-radius: 6px;
+        background: var(--btn-bg);
+        color: var(--btn-fg);
+        font-size: 0.8rem;
+        font-weight: 500;
+        padding: 0.35rem 0.7rem;
+      }
+
+      button.copy-btn:hover {
+        opacity: 0.9;
+      }
+
+      .links {
+        margin-top: 1.75rem;
+        padding-top: 1rem;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1rem;
+        font-size: 0.9rem;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <span class="badge">Git Smart HTTP Mirror</span>
+      <h1 id="repo-title">Git 裸仓库镜像 / Bare Git Repository Mirror</h1>
+      <p id="desc-zh">
+        该地址为 Git 裸仓库（bare
+        repository）同步镜像端点，不支持直接在浏览器中浏览文件树，请使用
+        <code>git</code> 命令行客户端克隆或拉取。
+      </p>
+      <p id="desc-en">
+        This URL serves a bare Git repository over Git Smart HTTP and cannot be
+        browsed as a directory tree. Use the <code>git</code> CLI below to clone
+        or fetch.
+      </p>
+
+      <section id="repo-commands">
+        <h2>克隆仓库 / Clone repository</h2>
+        <div class="cmd-box">
+          <code id="cmd-clone"
+            >git clone https://mirror.sjtu.edu.cn/git/&lt;repo&gt;.git</code
+          >
+          <button class="copy-btn" type="button" data-target="cmd-clone">
+            复制
+          </button>
+        </div>
+
+        <h2>替换已有仓库远程地址 / Switch existing remote</h2>
+        <div class="cmd-box">
+          <code id="cmd-remote"
+            >git remote set-url origin
+            https://mirror.sjtu.edu.cn/git/&lt;repo&gt;.git</code
+          >
+          <button class="copy-btn" type="button" data-target="cmd-remote">
+            复制
+          </button>
+        </div>
+      </section>
+
+      <noscript>
+        <p>
+          请将当前浏览器地址栏中的 URL 直接传递给
+          <code>git clone &lt;URL&gt;</code> 使用。
+        </p>
+      </noscript>
+
+      <div class="links">
+        <a href="/">← 返回镜像列表 (Mirror List)</a>
+        <a id="help-link" href="/docs">查看镜像使用文档 (Documentation)</a>
+        <a
+          href="https://git.sjtu.edu.cn/sjtug"
+          rel="noreferrer"
+          target="_blank"
+        >
+          SJTUG GitLab 托管镜像
+        </a>
+      </div>
+    </main>
+
+    <script>
+      (function () {
+        var rawPath = window.location.pathname.replace(/\/+$/, "");
+        var origin = window.location.origin;
+        var titleEl = document.getElementById("repo-title");
+        var cmdsEl = document.getElementById("repo-commands");
+        var cloneEl = document.getElementById("cmd-clone");
+        var remoteEl = document.getElementById("cmd-remote");
+        var helpEl = document.getElementById("help-link");
+
+        if (!rawPath || rawPath === "/git") {
+          titleEl.textContent = "SJTUG Git 仓库镜像端点 (/git/)";
+          cmdsEl.classList.add("hidden");
+          document.getElementById("desc-zh").textContent =
+            "此路径下托管了 SJTUG 镜像站的 Git 裸仓库镜像（如 git/linux.git、git/llvm-project.git、git/brew.git 等）。请返回首页镜像列表选择具体仓库。";
+          document.getElementById("desc-en").textContent =
+            "This prefix hosts bare Git mirrors on SJTUG Mirror. Visit the mirror list on the home page to select a specific git/* repository.";
+          return;
+        }
+
+        var repoName = rawPath.replace(/^\/+/, "");
+        var cloneUrl = origin + "/" + repoName;
+        titleEl.textContent = repoName;
+        document.title = repoName + " · SJTUG Git 镜像指南";
+        cloneEl.textContent = "git clone " + cloneUrl;
+        remoteEl.textContent = "git remote set-url origin " + cloneUrl;
+        helpEl.setAttribute("href", "/docs/" + repoName);
+
+        var buttons = document.querySelectorAll("button.copy-btn");
+        buttons.forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            var target = document.getElementById(
+              btn.getAttribute("data-target"),
+            );
+            if (!target || !navigator.clipboard) return;
+            navigator.clipboard.writeText(target.textContent).then(function () {
+              var prev = btn.textContent;
+              btn.textContent = "已复制";
+              setTimeout(function () {
+                btn.textContent = prev;
+              }, 1500);
+            });
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

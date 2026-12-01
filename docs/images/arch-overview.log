@@ -1,0 +1,13 @@
+This is TeX, Version 3.141592653 (TeX Live 2025/nixos.org) (preloaded format=tex 1980.1.1)  22 NOV 2026 18:00
+**arch-overview.tex
+(./arch-overview.tex
+! Undefined control sequence.
+l.1 \documentclass
+                  [10pt]{article}
+? 
+! Emergency stop.
+l.1 
+    
+End of file on the terminal!
+
+No pages of output.

@@ -1,0 +1,29 @@
+base: https://repo.anaconda.com/pkgs
+repos:
+  - main/noarch
+  - main/linux-64
+  - main/linux-aarch64
+  - main/linux-ppc64le
+  - main/linux-armv6l
+  - main/linux-armv7l
+  - main/linux-32
+  - main/osx-64
+  - main/osx-arm64
+  - main/win-64
+  - main/win-32
+  - r/noarch
+  - r/linux-64
+  - r/linux-aarch64
+  - r/linux-ppc64le
+  - r/linux-armv6l
+  - r/linux-armv7l
+  - r/linux-32
+  - r/osx-64
+  - r/osx-arm64
+  - r/win-64
+  - r/win-32
+  - msys2/noarch
+  - msys2/linux-64
+  - msys2/osx-64
+  - msys2/win-64
+  - msys2/win-32

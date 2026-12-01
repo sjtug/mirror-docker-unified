@@ -1,6 +1,5 @@
 # gateway-gen
 
-The config.toml generator for rsync-sjtug
+The `rsync-gateway.toml` generator for `rsync-sjtug`.
 
-caddy-gen reads lug configuration of Siyuan and Zhiyuan, then generate
-corresponding config.toml for both servers.
+`gateway-gen` reads the canonical Sisyphus TOML configuration (`hosts/mirror-{siyuan,zhiyuan}/config.toml`) via the shared `sisyphus_schema` PyO3 binding and generates the corresponding `rsync-gateway.toml` endpoints.

@@ -6,7 +6,7 @@ Caddy remains responsible for safely encoding untrusted request values. Edge
 Vector parses that JSON, selects the downstream fields, and re-encodes one
 compact JSON object in the Vector event's `message` field. The event also
 retains Vector's `file` field and adds `org` and `server` outside `message`.
-Central forwarding is required on Siyuan and Zhiyuan and uses the shared
+Central forwarding is required on Siyuan, Zhiyuan, and FTP and uses the shared
 `CN=sjtu` mTLS client identity; local and CI configurations remain metrics-only.
 
 ## Forwarded fields
@@ -53,7 +53,7 @@ the central sink.
 
 The same normalized event feeds local Prometheus metrics. Vector derives the
 repository from the first URL path segment (`/git/<repo>` is kept as a compound
-repository name), excludes root and operational `/monitor/` and `/lug/`
+repository name), excludes root and operational `/monitor/`, `/sisyphus/`, and `/lug/`
 requests, and validates the label against the site-specific generated
 `caddy/repositories.<site>.csv` enrichment table. Unknown public path segments
 share the bounded `_other` label instead of creating attacker-controlled time

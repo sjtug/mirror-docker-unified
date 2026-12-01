@@ -1,0 +1,112 @@
+diff --git a/rsync-fetcher/src/main.rs b/rsync-fetcher/src/main.rs
+index 7035797..757b027 100644
+--- a/rsync-fetcher/src/main.rs
++++ b/rsync-fetcher/src/main.rs
+@@ -27,7 +27,7 @@ use rsync_core::s3::{S3Opts, build_operator};
+ use crate::pg::{
+     analyse_objects, create_fl_table, drop_fl_table, insert_file_list_to_db, update_parent_ids,
+ };
+-use crate::plan::diff_and_apply;
++use crate::plan::{diff_and_apply, matches_latest_live_revision};
+ use crate::rsync::{TaskBuilders, finalize, start_handshake};
+ use crate::utils::{flatten_err, plan_stat};
+ 
+@@ -75,6 +75,17 @@ async fn main() -> Result<()> {
+ 
+     info!("generating transfer plan.");
+     ensure_repository(namespace, &mut db_conn).await?;
++    if let Some(live_rev) = matches_latest_live_revision(namespace, &mut db_conn).await? {
++        info!(
++            revision = live_rev,
++            "file list matches latest live revision; skipping no-op revision creation."
++        );
++        drop(conn);
++        drop_fl_table(namespace, &mut db_conn).await?;
++        system_guard.unlock().await?;
++        ns_guard.unlock().await?;
++        return Ok(());
++    }
+     let revision = create_revision(namespace, RevisionStatus::Partial, &mut db_conn).await?;
+     // Run queries to
+     // 1. diff files to be transferred
+diff --git a/rsync-fetcher/src/plan.rs b/rsync-fetcher/src/plan.rs
+index 74e880a..52fba82 100644
+--- a/rsync-fetcher/src/plan.rs
++++ b/rsync-fetcher/src/plan.rs
+@@ -11,6 +11,76 @@ use sqlx::{Acquire, Error, FromRow, Postgres, Row};
+ use tap::Tap;
+ use tracing::{info, instrument};
+ 
++/// Check whether the staged file list in `{ns_table}_fl` is identical to the latest `live`
++/// revision for `namespace`. Returns `Some(revision)` when no files, directories, or symlinks
++/// were added, removed, or modified so callers can skip creating a redundant no-op revision.
++#[instrument(skip(db))]
++pub async fn matches_latest_live_revision<'a>(
++    namespace: &str,
++    db: impl Acquire<'a, Database = Postgres>,
++) -> Result<Option<i32>> {
++    let mut conn = db.acquire().await?;
++    let latest_live: Option<i32> = sqlx::query_scalar(
++        r#"
++        SELECT revision
++        FROM revisions
++        WHERE repository = (SELECT id FROM repositories WHERE name = $1)
++          AND status = 'live'
++        ORDER BY revision DESC
++        LIMIT 1
++        "#,
++    )
++    .bind(namespace)
++    .fetch_optional(&mut *conn)
++    .await?;
++
++    let Some(live_rev) = latest_live else {
++        return Ok(None);
++    };
++
++    let ns_table = namespace_as_table(namespace);
++    let has_diff: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
++        r#"
++        WITH fl_entries AS (
++            SELECT
++                filename,
++                len,
++                modify_time,
++                CASE
++                    WHEN is_regular(mode) THEN 'regular'::filetype
++                    WHEN is_directory(mode) THEN 'directory'::filetype
++                    WHEN is_symlink(mode) THEN 'symlink'::filetype
++                END AS type,
++                CASE
++                    WHEN is_symlink(mode) THEN target
++                    ELSE NULL
++                END AS target
++            FROM {ns_table}_fl
++            WHERE is_regular(mode) OR is_directory(mode) OR is_symlink(mode)
++        ),
++        live_entries AS (
++            SELECT filename, len, modify_time, type, target
++            FROM objects
++            WHERE revision = $1
++        )
++        SELECT EXISTS (
++            (SELECT filename, len, modify_time, type, target FROM fl_entries
++             EXCEPT
++             SELECT filename, len, modify_time, type, target FROM live_entries)
++            UNION ALL
++            (SELECT filename, len, modify_time, type, target FROM live_entries
++             EXCEPT
++             SELECT filename, len, modify_time, type, target FROM fl_entries)
++        )
++        "#
++    )))
++    .bind(live_rev)
++    .fetch_one(&mut *conn)
++    .await?;
++
++    Ok((!has_diff).then_some(live_rev))
++}
++
+ /// Diff local and remote file list.
+ ///
+ /// Returns a list of files that need to be transferred, and count of rows copied from previous revisions.

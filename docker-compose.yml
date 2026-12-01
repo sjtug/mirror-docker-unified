@@ -23,8 +23,6 @@ services:
       - "./data/caddy/config:/config"
       - "./data/caddy/log:/var/log/caddy"
       - "mirrorz-volume:/var/www/mirrorz:ro"
-      - "./caddy/Caddyfile.siyuan:/etc/caddy/Caddyfile.siyuan:ro"
-      - "./caddy/Caddyfile.zhiyuan:/etc/caddy/Caddyfile.zhiyuan:ro"
       - "./caddy/waf:/etc/caddy/waf:ro"
       - "./secrets/well-known:/var/www/.well-known:ro"
     ports:
@@ -67,23 +65,23 @@ services:
         soft: 80000
         hard: 120000
 
-  lug:
+  sisyphus:
     restart: unless-stopped
-    command: -c /config.yaml
+    command: -c /config.toml
     networks:
       - ipv6-service-net
       - proxy-net
       - redis-net
       - postgres-net
-    # Built by nix2container: `make nix-images` (nix run .#image-lug.copyToDockerDaemon)
-    image: sjtug/lug:latest
+    # Built by nix2container: `make nix-images` (nix run .#image-sisyphus.copyToDockerDaemon)
+    image: sjtug/sisyphus:latest
     pull_policy: never
     expose:
       - 8081
       - 7001
     volumes:
-      - "./lug/worker-script:/worker-script:ro"
-      - "./data/lug:/data"
+      - "./sisyphus/worker-script:/worker-script:ro"
+      - "./data/sisyphus:/data"
       - "mirrorz-volume:/mirrorz"
       - "./secrets/git-credentials:/root/.git-credentials:ro"
       - "./secrets/lug-secrets.sh:/root/lug-secrets.sh:ro"
@@ -92,15 +90,15 @@ services:
       - "./secrets/gcp:/secrets_gcp:ro"
       - "./secrets/pg.env:/secrets_pg:ro"
       - "./common/gai.conf:/etc/gai.conf:ro"
-      - "./config.siyuan.yaml:/config.siyuan.yaml:ro"
-      - "./config.zhiyuan.yaml:/config.zhiyuan.yaml:ro"
+      - "./hosts/mirror-siyuan/config.toml:/config.siyuan.toml:ro"
+      - "./hosts/mirror-zhiyuan/config.toml:/config.zhiyuan.toml:ro"
     tmpfs: /var/cache
     environment:
       RUST_LOG: info
     env_file:
       - "./secrets/mirror-clone.env"
     healthcheck:
-      test: curl -f http://localhost:7001/lug/v1/manager/summary || exit 1
+      test: curl -f http://localhost:7001/sisyphus/v1/manager/summary || exit 1
       interval: 1m30s
       timeout: 10s
       retries: 3
@@ -301,6 +299,20 @@ services:
     # Built by nix2container: `make nix-images` (nix run .#image-git-backend.copyToDockerDaemon)
     image: sjtug/git-backend:latest
     pull_policy: never
+    logging:
+      options:
+        max-size: "2M"
+        max-file: "10"
+    restart: unless-stopped
+    networks:
+      - ipv6-service-net
+
+  yadex:
+    # Built by nix2container: `make nix-images` (nix run .#image-yadex.copyToDockerDaemon)
+    image: sjtug/yadex:latest
+    pull_policy: never
+    expose:
+      - 8880
     logging:
       options:
         max-size: "2M"

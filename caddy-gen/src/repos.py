@@ -1,9 +1,11 @@
-from typing_extensions import override
-from loguru import logger
 import dataclasses as dc
+import re
+from typing import override
 
-from node import Node
 from build_blocks import *
+from config import DEFAULT_BROWSE_FILE_LIMIT
+from loguru import logger
+from node import Node
 
 
 class Repo:
@@ -22,6 +24,9 @@ class Repo:
     def get_name(self) -> str:  # pyright: ignore[reportReturnType]
         pass
 
+    def get_all_names(self) -> list[str]:
+        return [self.get_name()]
+
 
 @dc.dataclass
 class FileServerRepo(Repo):
@@ -29,22 +34,57 @@ class FileServerRepo(Repo):
     path: str = ""
     show_hidden: str | bool = False
     extra_directives: list[Node] = dc.field(default_factory=list)
+    force_gzip: bool = False
+    yadex_addr: str | None = None
+    browse_file_limit: int = DEFAULT_BROWSE_FILE_LIMIT
+
+    def real_root(self) -> str:
+        return self.path[: -len(self.name)][:-1]
+
+    def can_consolidate(self, storage_container_dir: str) -> bool:
+        return (
+            self.real_root() == storage_container_dir
+            and not self.extra_directives
+            and self.show_hidden is not True
+        )
 
     @override
     def as_repo(self) -> list[Node]:
-        real_root = self.path[: -len(self.name)][:-1]
+        real_root = self.real_root()
         base = f"/{self.name}/*"
+        if self.yadex_addr and self.real_root() and self.show_hidden is not True:
+            show_hidden_paths = (
+                self.show_hidden if isinstance(self.show_hidden, str) else ""
+            )
+            force_gzip_paths = [base] if self.force_gzip else None
+            return [
+                Node(
+                    f"handle {base}",
+                    yadex_route_children(
+                        real_root,
+                        self.yadex_addr,
+                        show_hidden_paths=show_hidden_paths,
+                        force_gzip_paths=force_gzip_paths,
+                        extra_directives=self.extra_directives,
+                    ),
+                )
+            ]
+
+        handle_prefix = [Node("encode gzip zstd")] if self.force_gzip else []
+        browse = browse_block(self.browse_file_limit)
         if not self.show_hidden:  # '' or False, hide .*
             return [
                 Node(
                     f"handle {base}",
                     [
+                        *handle_prefix,
+                        *self.extra_directives,
                         Node(
-                            "file_server browse",
+                            "file_server",
                             [
                                 Node(f"root {real_root}"),
                                 Node("hide .*"),
-                                *self.extra_directives,
+                                browse,
                             ],
                         ),
                         *hidden(),
@@ -56,6 +96,8 @@ class FileServerRepo(Repo):
                 Node(
                     f"handle {base}",
                     [
+                        *handle_prefix,
+                        *self.extra_directives,
                         Node(f"@show_hidden path {self.show_hidden}"),
                         Node(
                             "file_server @show_hidden",
@@ -64,11 +106,11 @@ class FileServerRepo(Repo):
                             ],
                         ),
                         Node(
-                            "file_server browse",
+                            "file_server",
                             [
                                 Node(f"root {real_root}"),
                                 Node("hide .*"),
-                                *self.extra_directives,
+                                browse,
                             ],
                         ),
                         *hidden(self.show_hidden),
@@ -80,10 +122,15 @@ class FileServerRepo(Repo):
                 Node(
                     f"handle {base}",
                     [
+                        *handle_prefix,
+                        *self.extra_directives,
                         Node(
-                            "file_server browse",
-                            [Node(f"root {real_root}"), *self.extra_directives],
-                        )
+                            "file_server",
+                            [
+                                Node(f"root {real_root}"),
+                                browse,
+                            ],
+                        ),
                     ],
                 )
             ]
@@ -94,19 +141,21 @@ class FileServerRepo(Repo):
 
     @override
     def as_subdomain(self) -> list[Node]:
+        browse = browse_block(self.browse_file_limit)
         if not self.show_hidden:  # '' or False, hide .*
             return (
                 gzip("/*")
                 + log()
                 + [
+                    *self.extra_directives,
                     Node(
-                        "file_server /* browse",
+                        "file_server /*",
                         [
                             Node(f"root {self.path}"),
                             Node("hide .*"),
-                            *self.extra_directives,
+                            browse,
                         ],
-                    )
+                    ),
                 ]
                 + hidden()
             )
@@ -115,6 +164,7 @@ class FileServerRepo(Repo):
                 gzip("/*")
                 + log()
                 + [
+                    *self.extra_directives,
                     Node(f"@show_hidden path {self.show_hidden}"),
                     Node(
                         "file_server @show_hidden",
@@ -123,11 +173,11 @@ class FileServerRepo(Repo):
                         ],
                     ),
                     Node(
-                        "file_server /* browse",
+                        "file_server /*",
                         [
                             Node(f"root {self.path}"),
                             Node("hide .*"),
-                            *self.extra_directives,
+                            browse,
                         ],
                     ),
                 ]
@@ -138,10 +188,14 @@ class FileServerRepo(Repo):
                 gzip("/*")
                 + log()
                 + [
+                    *self.extra_directives,
                     Node(
-                        "file_server /* browse",
-                        [Node(f"root {self.path}"), *self.extra_directives],
-                    )
+                        "file_server /*",
+                        [
+                            Node(f"root {self.path}"),
+                            browse,
+                        ],
+                    ),
                 ]
             )
 
@@ -157,6 +211,18 @@ class ProxyRepo(Repo):
     strip_prefix: bool = False
     rewrite_host: bool = True
     extra_directives: list[Node] = dc.field(default_factory=list)
+    extra_names: list[str] = dc.field(default_factory=list)
+
+    def can_consolidate(self) -> bool:
+        return (
+            not self.strip_prefix
+            and not self.rewrite_host
+            and not self.extra_directives
+        )
+
+    @override
+    def get_all_names(self) -> list[str]:
+        return [self.name, *self.extra_names]
 
     @override
     def as_repo(self) -> list[Node]:
@@ -168,7 +234,8 @@ class ProxyRepo(Repo):
         )
         directive = "handle_path" if self.strip_prefix else "handle"
         return [
-            Node(f"{directive} /{self.name}/*", [proxy_node, *self.extra_directives])
+            Node(f"{directive} /{name}/*", [proxy_node, *self.extra_directives])
+            for name in self.get_all_names()
         ]
 
     @override
@@ -249,8 +316,112 @@ class RedirRepo(Repo):
         return self.name
 
 
-def bandwidth_quota_path(repo: Repo) -> str | None:
-    """Return the directly served path covered by download-byte quotas."""
+def bandwidth_quota_paths(repo: Repo) -> list[str]:
+    """Return directly served wildcard paths covered by download-byte quotas."""
     if isinstance(repo, (FileServerRepo, ProxyRepo)):
-        return f"/{repo.get_name()}/*"
-    return None
+        return [f"/{name}/*" for name in repo.get_all_names()]
+    return []
+
+
+def bandwidth_quota_path(repo: Repo) -> str | None:
+    """Return the primary directly served path covered by download-byte quotas."""
+    paths = bandwidth_quota_paths(repo)
+    return paths[0] if paths else None
+
+
+def _sanitize_matcher_suffix(label: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", label).strip("_").lower()
+    return cleaned or "upstream"
+
+
+def consolidate_file_server_repos(
+    repos: list[FileServerRepo],
+    storage_container_dir: str,
+    yadex_addr: str | None = None,
+    browse_file_limit: int = DEFAULT_BROWSE_FILE_LIMIT,
+) -> list[Node]:
+    """Emit a single path-matched file_server (+ optional yadex) block for standard repos."""
+    if not repos:
+        return []
+
+    slash_paths = [f"/{r.get_name()}" for r in repos]
+    wildcard_paths = [f"/{r.get_name()}/*" for r in repos]
+    force_gzip_paths = [f"/{r.get_name()}/*" for r in repos if r.force_gzip]
+    show_hidden_tokens: list[str] = []
+    for r in repos:
+        if isinstance(r.show_hidden, str) and r.show_hidden.strip():
+            show_hidden_tokens.append(r.show_hidden.strip())
+    show_hidden_paths = " ".join(show_hidden_tokens)
+
+    nodes: list[Node] = [
+        Node(f"@static_repo_slash path {' '.join(slash_paths)}"),
+        Node("redir @static_repo_slash {http.request.uri.path}/ 301"),
+        Node(f"@static_repos path {' '.join(wildcard_paths)}"),
+    ]
+
+    if yadex_addr:
+        handle_children = yadex_route_children(
+            storage_container_dir,
+            yadex_addr,
+            show_hidden_paths=show_hidden_paths,
+            force_gzip_paths=force_gzip_paths or None,
+        )
+    else:
+        handle_children = []
+        if force_gzip_paths:
+            handle_children.append(
+                Node(f"@static_force_gzip path {' '.join(force_gzip_paths)}")
+            )
+            handle_children.append(Node("encode @static_force_gzip gzip zstd"))
+        if show_hidden_paths:
+            handle_children.append(Node(f"@show_hidden path {show_hidden_paths}"))
+            handle_children.append(
+                Node(
+                    "file_server @show_hidden",
+                    [Node(f"root {storage_container_dir}")],
+                )
+            )
+        handle_children.append(
+            Node(
+                "file_server",
+                [
+                    Node(f"root {storage_container_dir}"),
+                    Node("hide .*"),
+                    browse_block(browse_file_limit),
+                ],
+            )
+        )
+        handle_children.extend(hidden(show_hidden_paths))
+
+    nodes.append(Node("handle @static_repos", handle_children))
+    return nodes
+
+
+def consolidate_proxy_repos(
+    proxy_to: str,
+    repos: list[ProxyRepo],
+    *,
+    include_git_index: bool = False,
+    matcher_tag: str | None = None,
+) -> list[Node]:
+    """Emit a single path-matched reverse_proxy block for identical pass-through ProxyRepos."""
+    if not repos:
+        return []
+
+    suffix = _sanitize_matcher_suffix(matcher_tag or proxy_to)
+    slash_paths: list[str] = []
+    match_paths: list[str] = []
+    if include_git_index:
+        slash_paths.append("/git")
+        match_paths.append("/git/")
+    for repo in repos:
+        for name in repo.get_all_names():
+            slash_paths.append(f"/{name}")
+            match_paths.append(f"/{name}/*")
+
+    return [
+        Node(f"@proxy_{suffix}_slash path {' '.join(slash_paths)}"),
+        Node(f"redir @proxy_{suffix}_slash {{http.request.uri.path}}/ 301"),
+        Node(f"@proxy_{suffix} path {' '.join(match_paths)}"),
+        Node(f"handle @proxy_{suffix}", [Node(f"reverse_proxy {proxy_to}")]),
+    ]

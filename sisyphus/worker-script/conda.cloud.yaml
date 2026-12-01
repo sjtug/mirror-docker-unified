@@ -1,0 +1,24 @@
+base: https://conda.anaconda.org
+repos:
+  - conda-forge/noarch
+  - conda-forge/linux-64
+  - conda-forge/linux-aarch64
+  - conda-forge/osx-64
+  - conda-forge/osx-arm64
+  - conda-forge/win-64
+  - bioconda/noarch
+  - bioconda/linux-64
+  - bioconda/linux-aarch64
+  - bioconda/osx-64
+  - bioconda/osx-arm64
+  - pytorch/noarch
+  - pytorch/linux-64
+  - pytorch/linux-aarch64
+  - pytorch/osx-64
+  - pytorch/osx-arm64
+  - pytorch/win-64
+  - pytorch/win-32
+exclude:
+  # Upstream bioconda/noarch/repodata.json SHA-256 mismatch (verified 2026-11-29:
+  # repodata expects e7495cff..., upstream bytes hash to da2b05bb...).
+  - bioconda/noarch/bioconda-repodata-patches-20240805-0.tar.bz2

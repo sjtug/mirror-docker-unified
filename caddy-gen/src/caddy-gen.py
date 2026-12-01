@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 
-import yaml
-from loguru import logger
 import argparse
 import csv
+import dataclasses as dc
 import difflib
 import io
+import json
+import os
 
-from config import *
-from repos import *
 from build_blocks import *
+from config import *
+from config_loader import load_config
+from loguru import logger
 from node import *
+from repos import *
+from storage import local_repository_dirs, validate_config_storage_paths
 
 DESC = "A simple Caddyfile generator for siyuan."
 
@@ -47,13 +51,68 @@ def write_generated(path: str, content: str, fail_on_change: bool) -> bool:
     return True
 
 
-def common() -> list[Node]:
-    frontends = Node(
+def _root_file_server_handle(
+    storage_container_dir: str,
+    yadex_addr: str | None = None,
+) -> Node:
+    if yadex_addr:
+        return Node(
+            "handle",
+            yadex_route_children(
+                storage_container_dir,
+                yadex_addr,
+                serve_root=True,
+            ),
+        )
+    return Node(
         "handle",
         [
-            Node("reverse_proxy /* frontend:3000"),
+            Node(
+                "file_server",
+                [
+                    Node(f"root {storage_container_dir}"),
+                    Node("hide .*"),
+                    browse_block(DEFAULT_BROWSE_FILE_LIMIT),
+                ],
+            ),
+            *hidden(),
         ],
     )
+
+
+def common(
+    upstreams: dict[str, str | None] | None = None,
+    extra_monitor_proxies: list[dict[str, str]] | None = None,
+    *,
+    root_file_server: bool = False,
+    storage_container_dir: str = "/srv/mirror",
+) -> list[Node]:
+    up = upstreams or {}
+    frontend_addr = up.get("frontend", "frontend:3000")
+    sisyphus_addr = up.get("sisyphus", up.get("lug", SISYPHUS_ADDR))
+    node_exporter_addr = up.get("node_exporter", NODE_EXPORTER_ADDR)
+    cadvisor_addr = up.get("cadvisor", CADVISOR_ADDR)
+    sisyphus_exporter_addr = up.get(
+        "sisyphus_exporter", up.get("lug_exporter", SISYPHUS_EXPORTER_ADDR)
+    )
+    mirror_intel_addr = up.get("mirror_intel", MIRROR_INTEL_ADDR)
+    vector_addr = up.get("vector", "vector:9598")
+    rsync_gateway_addr = up.get("rsync_gateway", RSYNC_GATEWAY_ADDR)
+    yadex_addr = up.get("yadex", YADEX_ADDR) if "yadex" not in up else up.get("yadex")
+    if extra_monitor_proxies is None:
+        extra_monitor_proxies = []
+
+    if root_file_server:
+        frontends = _root_file_server_handle(
+            storage_container_dir, yadex_addr=yadex_addr
+        )
+    else:
+        frontends = Node(
+            "handle",
+            [
+                Node(f"reverse_proxy /* {frontend_addr}"),
+            ],
+        )
 
     mirrorz = Node(
         "handle /mirrorz/*",
@@ -81,45 +140,94 @@ def common() -> list[Node]:
         ],
     )
 
-    lug = Node(
-        "handle /lug/*",
+    sisyphus = Node(
+        "handle /sisyphus/*",
         [
             Node(
-                f"reverse_proxy /lug/* {LUG_ADDR}",
+                "@allow_sisyphus_summary",
                 [
-                    Node("header_down Access-Control-Allow-Origin *"),
-                    Node("header_down Access-Control-Request-Method GET"),
+                    Node("method GET HEAD OPTIONS"),
+                    Node("path /sisyphus/v1/manager/summary"),
                 ],
             ),
-            Node("@reject_lug_api", [Node("path /lug/v1/admin/*")]),
-            Node("respond @reject_lug_api 403"),
-        ],
-    )
-
-    monitors = Node(
-        "handle /monitor/*",
-        [
-            *auth_guard("/monitor/*", "{$MONITOR_USER}", "{$MONITOR_PASSWORD_HASHED}"),
-            *reverse_proxy("/monitor/node_exporter", NODE_EXPORTER_ADDR),
-            *reverse_proxy("/monitor/cadvisor", CADVISOR_ADDR),
-            *reverse_proxy("/monitor/lug", LUG_EXPORTER_ADDR),
-            *reverse_proxy("/monitor/mirror-intel", MIRROR_INTEL_ADDR),
-            *reverse_proxy("/monitor/vector", "vector:9598"),
-            *reverse_proxy("/monitor/rsync-gateway", RSYNC_GATEWAY_ADDR),
             Node(
-                "handle /monitor/caddy/metrics",
+                "handle @allow_sisyphus_summary",
                 [
-                    Node("rewrite * /metrics"),
                     Node(
-                        "reverse_proxy 127.0.0.1:2019",
-                        [Node("header_up Host localhost:2019")],
+                        f"reverse_proxy {sisyphus_addr}",
+                        [
+                            Node("header_down Access-Control-Allow-Origin *"),
+                            Node(
+                                'header_down Access-Control-Allow-Methods "GET, HEAD, OPTIONS"'
+                            ),
+                        ],
                     ),
                 ],
             ),
-            *reverse_proxy("/monitor/docker-gcr", "siyuan-gcr-registry:5001"),
-            *reverse_proxy("/monitor/docker-registry", "siyuan-docker-registry:5001"),
+            Node("handle", [Node("respond 403")]),
         ],
     )
+
+    lug_compat = Node(
+        "handle /lug/*",
+        [
+            Node(
+                "@allow_lug_summary",
+                [
+                    Node("method GET HEAD OPTIONS"),
+                    Node("path /lug/v1/manager/summary"),
+                ],
+            ),
+            Node(
+                "handle @allow_lug_summary",
+                [
+                    Node(
+                        f"reverse_proxy {sisyphus_addr}",
+                        [
+                            Node("header_down Access-Control-Allow-Origin *"),
+                            Node(
+                                'header_down Access-Control-Allow-Methods "GET, HEAD, OPTIONS"'
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            Node("handle", [Node("respond 403")]),
+        ],
+    )
+
+    monitor_children = [
+        *auth_guard("/monitor/*", "{$MONITOR_USER}", "{$MONITOR_PASSWORD_HASHED}"),
+        *reverse_proxy("/monitor/node_exporter", node_exporter_addr),
+        *reverse_proxy("/monitor/cadvisor", cadvisor_addr),
+        *reverse_proxy("/monitor/sisyphus", sisyphus_exporter_addr),
+        *reverse_proxy("/monitor/lug", sisyphus_exporter_addr),
+    ]
+    if mirror_intel_addr:
+        monitor_children.extend(
+            reverse_proxy("/monitor/mirror-intel", mirror_intel_addr)
+        )
+    monitor_children.extend(reverse_proxy("/monitor/vector", vector_addr))
+    if rsync_gateway_addr:
+        monitor_children.extend(
+            reverse_proxy("/monitor/rsync-gateway", rsync_gateway_addr)
+        )
+    monitor_children.append(
+        Node(
+            "handle /monitor/caddy/metrics",
+            [
+                Node("rewrite * /metrics"),
+                Node(
+                    "reverse_proxy 127.0.0.1:2019",
+                    [Node("header_up Host localhost:2019")],
+                ),
+            ],
+        )
+    )
+    for proxy in extra_monitor_proxies:
+        monitor_children.extend(reverse_proxy(proxy["prefix"], proxy["target"]))
+
+    monitors = Node("handle /monitor/*", monitor_children)
 
     crawler_rewrite = Node(  # pyright: ignore[reportUnusedVariable]
         "rewrite",
@@ -150,7 +258,9 @@ def common() -> list[Node]:
         + [BLANK_NODE]
         + [mirrorz]
         + [BLANK_NODE]
-        + [lug]
+        + [sisyphus]
+        + [BLANK_NODE]
+        + [lug_compat]
         + [BLANK_NODE]
         + [monitors]
         + [BLANK_NODE]
@@ -158,7 +268,33 @@ def common() -> list[Node]:
     )
 
 
-def common_http() -> list[Node]:
+def common_http(
+    *,
+    http_root_file_server: bool = False,
+    storage_container_dir: str = "/srv/mirror",
+    yadex_addr: str | None = YADEX_ADDR,
+) -> list[Node]:
+    if http_root_file_server:
+        well_known = Node(
+            "handle /.well-known/*",
+            [
+                Node("uri strip_prefix /.well-known"),
+                Node(
+                    "file_server",
+                    [
+                        Node("root /var/www/.well-known"),
+                    ],
+                ),
+            ],
+        )
+        return (
+            log()
+            + [BLANK_NODE]
+            + [_root_file_server_handle(storage_container_dir, yadex_addr=yadex_addr)]
+            + [BLANK_NODE]
+            + [well_known]
+        )
+
     http_redirect_to_https = Node(
         "handle",
         [
@@ -177,125 +313,375 @@ def handle(repo: Repo, children: list[Node]) -> list[Node]:
 
 
 def repo_redir(repo: Repo) -> list[Node]:
-    return [Node(f"redir /{repo.get_name()} /{repo.get_name()}/ 301")]
+    return [Node(f"redir /{name} /{name}/ 301") for name in repo.get_all_names()]
 
 
-def dict_to_repo(repo: dict[str, str]) -> Repo | None:
+def load_site_config(path: str | os.PathLike[str]) -> dict:
+    """Load, validate, and resolve a canonical sisyphus TOML site config."""
+    return load_config(path)
+
+
+def _resolve_input_path(base_dir: str, site: str, *, hosts_dir: bool) -> str:
+    return (
+        f"{base_dir}/mirror-{site}/config.toml"
+        if hosts_dir
+        else f"{base_dir}/config.{site}.toml"
+    )
+
+
+def _repo_unified(repo: dict) -> str:
+    return repo["serve"].get("unified") or ""
+
+
+def dict_to_repo(
+    repo: dict,
+    *,
+    mirror_intel_addr: str = "mirror-intel:8000",
+    rsync_gateway_addr: str = "rsync-gateway:8000",
+    git_backend_addr: str = "git-backend",
+    yadex_addr: str | None = None,
+    storage_container_dir: str = "/srv/mirror",
+) -> Repo | None:
+    name = repo["name"]
+    serve = repo["serve"]
+    sync = repo.get("sync") if isinstance(repo.get("sync"), dict) else {}
     extra_directives = [
-        Node(directive) for directive in repo.get("extra_directives", list[str]())
+        Node(directive) for directive in (serve.get("extra_directives") or [])
     ]
-    serve_mode = repo.get("serve_mode", "default")
+    serve_mode = serve.get("mode", "default")
+    target = serve.get("target")
+    path = serve.get("path")
+    if path is None:
+        path = sync.get("path")
+    show_hidden = serve.get("show_hidden", False)
+    strip_prefix = serve.get("strip_prefix", False)
+    proxy_to = serve.get("proxy_to")
+
     if serve_mode == "redir":
-        return RedirRepo(repo["name"], repo["target"], False, extra_directives)
+        return RedirRepo(name, target, False, extra_directives)
     if serve_mode == "redir_force":
-        return RedirRepo(repo["name"], repo["target"], True, extra_directives)
+        return RedirRepo(name, target, True, extra_directives)
     if serve_mode == "default":
-        path = repo["path"]
-        name = repo["name"]
-        show_hidden = repo["show_hidden"] if "show_hidden" in repo else False
-        if not path.endswith(name):
+        if not path or not path.endswith(name):
             logger.error(
                 f'repo "{name}": {path} should have the same suffix as {name}, ignored'
             )
             return None
-        return FileServerRepo(name, path, show_hidden, extra_directives)
+        real_root = path[: -len(name)][:-1]
+        return FileServerRepo(
+            name,
+            path,
+            show_hidden,
+            extra_directives,
+            yadex_addr=yadex_addr if real_root == storage_container_dir else None,
+        )
     if serve_mode == "mirror_intel":
-        return ProxyRepo(
-            repo["name"], "mirror-intel:8000", False, False, extra_directives
-        )
+        return ProxyRepo(name, mirror_intel_addr, False, False, extra_directives)
     if serve_mode == "rsync_gateway":
-        return ProxyRepo(
-            repo["name"], "rsync-gateway:8000", False, False, extra_directives
-        )
+        return ProxyRepo(name, rsync_gateway_addr, False, False, extra_directives)
     if serve_mode == "proxy":
-        if repo.get("strip_prefix", False):
-            return ProxyRepo(
-                repo["name"], repo["proxy_to"], False, True, extra_directives
-            )
+        if strip_prefix:
+            return ProxyRepo(name, proxy_to, False, True, extra_directives)
         else:
-            return ProxyRepo(
-                repo["name"], repo["proxy_to"], True, True, extra_directives
-            )
+            return ProxyRepo(name, proxy_to, True, True, extra_directives)
     if serve_mode == "git":
-        return ProxyRepo(repo["name"], "git-backend", False, False, extra_directives)
+        extra_names = (
+            [f"{name}.git"]
+            if not name.endswith(".git")
+            and isinstance(path, str)
+            and path.endswith(".git")
+            else []
+        )
+        return ProxyRepo(
+            name,
+            git_backend_addr,
+            False,
+            False,
+            extra_directives,
+            extra_names=extra_names,
+        )
     if serve_mode == "ignore":
         return None
-    logger.error(f'repo "{repo["name"]}": unsupported serve mode {serve_mode}, ignored')
+    logger.error(f'repo "{name}": unsupported serve mode {serve_mode}, ignored')
     return None
 
 
+def render_site_hooks(
+    hooks: list[dict],
+    *,
+    direct_serve_paths: list[str] | None = None,
+    is_direct_serve_subdomain: bool = False,
+) -> list[Node]:
+    paths = direct_serve_paths or []
+    subs = {"__DIRECT_SERVE_PATHS__": " ".join(paths)}
+    rendered: list[list[Node]] = []
+    for hook in hooks:
+        when = hook.get("when", "always")
+        if when == "always":
+            pass
+        elif when == "has_direct_serve_paths":
+            if not paths:
+                continue
+        elif when == "direct_serve_subdomain":
+            if not is_direct_serve_subdomain:
+                continue
+        else:
+            raise ValueError(f"unsupported site hook condition: {when}")
+
+        hook_nodes = [node_from_spec(item, subs) for item in hook.get("nodes", [])]
+        if hook_nodes:
+            rendered.append(hook_nodes)
+
+    nodes: list[Node] = []
+    for idx, block in enumerate(rendered):
+        if idx > 0:
+            nodes.append(BLANK_NODE)
+        nodes.extend(block)
+    return nodes
+
+
+def _render_consolidated_scheme_repos(
+    repos: list[Repo],
+    *,
+    storage_container_dir: str,
+    yadex_addr: str | None,
+    git_backend_addr: str | None,
+) -> list[Node]:
+    """Group standard FileServerRepos and identical pass-through ProxyRepos into compact routes."""
+    non_git_repos = [r for r in repos if not r.get_name().startswith("git/")]
+    git_repos = [r for r in repos if r.get_name().startswith("git/")]
+
+    consolidated_fs: list[FileServerRepo] = []
+    consolidated_proxies: dict[str, list[ProxyRepo]] = {}
+    standalone_repos: list[Repo] = []
+
+    for repo in non_git_repos:
+        if isinstance(repo, FileServerRepo) and repo.can_consolidate(
+            storage_container_dir
+        ):
+            consolidated_fs.append(repo)
+        elif isinstance(repo, ProxyRepo) and repo.can_consolidate():
+            consolidated_proxies.setdefault(repo.proxy_to, []).append(repo)
+        else:
+            standalone_repos.append(repo)
+
+    consolidated_fs_prefixes = [r.get_name() for r in consolidated_fs]
+
+    # Any non-FileServerRepo nested beneath a consolidated FileServerRepo prefix
+    # must be evaluated ahead of `@static_repos` so the more specific route wins.
+    early_overrides: list[Node] = []
+    remaining_proxies: dict[str, list[ProxyRepo]] = {}
+    for proxy_to, group in consolidated_proxies.items():
+        normal_group: list[ProxyRepo] = []
+        for repo in group:
+            if any(
+                repo.get_name().startswith(f"{prefix}/")
+                for prefix in consolidated_fs_prefixes
+            ):
+                early_overrides.extend(repo_redir(repo) + repo.as_repo())
+            else:
+                normal_group.append(repo)
+        if normal_group:
+            remaining_proxies[proxy_to] = normal_group
+
+    remaining_standalone: list[Repo] = []
+    for repo in standalone_repos:
+        if any(
+            repo.get_name().startswith(f"{prefix}/")
+            for prefix in consolidated_fs_prefixes
+        ):
+            early_overrides.extend(repo_redir(repo) + repo.as_repo())
+        else:
+            remaining_standalone.append(repo)
+
+    nodes: list[Node] = []
+    nodes.extend(early_overrides)
+    nodes.extend(
+        consolidate_file_server_repos(
+            consolidated_fs,
+            storage_container_dir,
+            yadex_addr=yadex_addr,
+        )
+    )
+    for proxy_to, group in remaining_proxies.items():
+        nodes.extend(consolidate_proxy_repos(proxy_to, group))
+    for repo in remaining_standalone:
+        nodes.extend(repo_redir(repo) + repo.as_repo())
+
+    # Render git/* repositories after non-git repositories (preserving historical ordering).
+    consolidated_git_proxies: list[ProxyRepo] = []
+    standalone_git_repos: list[Repo] = []
+    for repo in git_repos:
+        if (
+            isinstance(repo, ProxyRepo)
+            and git_backend_addr
+            and repo.proxy_to == git_backend_addr
+            and repo.can_consolidate()
+        ):
+            consolidated_git_proxies.append(repo)
+        else:
+            standalone_git_repos.append(repo)
+
+    git_nodes: list[Node] = []
+    if consolidated_git_proxies and git_backend_addr:
+        git_nodes.extend(
+            consolidate_proxy_repos(
+                git_backend_addr,
+                consolidated_git_proxies,
+                include_git_index=True,
+                matcher_tag="git_backend",
+            )
+        )
+    for repo in standalone_git_repos:
+        git_nodes.extend(repo_redir(repo) + repo.as_repo())
+
+    if git_nodes:
+        if nodes:
+            nodes.append(BLANK_NODE)
+        nodes.extend(git_nodes)
+    elif nodes:
+        nodes.append(BLANK_NODE)
+
+    return nodes
+
+
 def gen_repos(
-    base: str, repos: dict[dict[str, str], str], first_site: bool, site: str
+    base: str,
+    repos: list[dict],
+    first_site: bool,
+    site: str,
+    subdomain_before_hooks: list[dict] | None = None,
+    subdomain_after_hooks: list[dict] | None = None,
+    upstreams: dict[str, str | None] | None = None,
+    storage_container_dir: str = "/srv/mirror",
 ) -> tuple[list[Node], list[Node], list[Node], list[str], list[str]]:
     outer_nodes = []
 
     http_bandwidth_quota_paths: list[str] = []
     https_bandwidth_quota_paths: list[str] = []
-    http_file_server_nodes: list[Node] = []
-    http_git_server_nodes: list[Node] = []
-    http_gzip_disabled_list = []
+    http_gzip_disabled_list: list[str] = []
+    https_gzip_disabled_list: list[str] = []
 
-    https_file_server_nodes: list[Node] = []
-    https_git_server_nodes: list[Node] = []
-    https_gzip_disabled_list = []
+    up = upstreams or {}
+    mirror_intel_addr = up.get("mirror_intel") or "mirror-intel:8000"
+    rsync_gateway_addr = up.get("rsync_gateway") or "rsync-gateway:8000"
+    git_backend_addr = up.get("git_backend") or "git-backend"
+    yadex_addr = YADEX_ADDR if "yadex" not in up else up.get("yadex")
 
+    parsed_repos: list[tuple[dict, Repo, bool]] = []
     for repo_ in repos:
-        repo = dict_to_repo(repo_)
-        if repo is not None:
-            if repo_.get("no_direct_serve", False):
-                continue
+        repo = dict_to_repo(
+            repo_,
+            mirror_intel_addr=mirror_intel_addr,
+            rsync_gateway_addr=rsync_gateway_addr,
+            git_backend_addr=git_backend_addr,
+            yadex_addr=yadex_addr,
+            storage_container_dir=storage_container_dir,
+        )
+        if repo is None:
+            continue
+        serve = repo_["serve"]
+        if serve.get("no_direct_serve", False):
+            continue
 
-            no_redir_http = False
-            if repo_.get("no_redir_http", False):
-                if is_local(base):
-                    logger.warning(
-                        f'repo "{repo["name"]}": BASE "{base}" might be a local url, "no_redir_http" will be ignored'  # pyright: ignore[reportIndexIssue]
-                    )
-                else:
-                    no_redir_http = True
-
-            leaf = repo_redir(repo) + repo.as_repo()
-            quota_path = bandwidth_quota_path(repo)
-            if quota_path is not None:
-                https_bandwidth_quota_paths.append(quota_path)
-                if no_redir_http:
-                    http_bandwidth_quota_paths.append(quota_path)
-            if repo.get_name().startswith("git/"):
-                if no_redir_http:
-                    http_git_server_nodes += leaf
-                https_git_server_nodes += leaf
-            else:
-                if no_redir_http:
-                    http_file_server_nodes += leaf
-                https_file_server_nodes += leaf
-
-            if "subdomain" in repo_ and first_site:
-                subdomain_quota = (
-                    bandwidth_quota_policy() + [BLANK_NODE]
-                    if quota_path is not None
-                    else []
+        no_redir_http = False
+        if serve.get("no_redir_http", False):
+            if is_local(base):
+                logger.warning(
+                    f'repo "{repo.get_name()}": BASE "{base}" might be a local url, "no_redir_http" will be ignored'
                 )
-                outer_nodes += [
-                    Node(
-                        repo_["subdomain"],
-                        waf_policy()
-                        + [BLANK_NODE]
-                        + subdomain_quota
-                        + repo.as_subdomain()
-                        + [sjtug_mirror_id(site)],
-                    )
-                ]
+            else:
+                no_redir_http = True
 
-            if not repo.enable_repo_gzip():
+        if not repo.enable_repo_gzip():
+            for name in repo.get_all_names():
                 if no_redir_http:
-                    http_gzip_disabled_list.append(repo.get_name())
-                https_gzip_disabled_list.append(repo.get_name())
+                    http_gzip_disabled_list.append(name)
+                https_gzip_disabled_list.append(name)
 
-    http_file_server_nodes += [BLANK_NODE]
-    https_file_server_nodes += [BLANK_NODE]
+        parsed_repos.append((repo_, repo, no_redir_http))
 
-    http_file_server_nodes += http_git_server_nodes
-    https_file_server_nodes += https_git_server_nodes
+    http_repos: list[Repo] = []
+    https_repos: list[Repo] = []
+
+    for repo_, repo, no_redir_http in parsed_repos:
+        serve = repo_["serve"]
+        https_repo = (
+            dc.replace(
+                repo,
+                force_gzip=any(
+                    repo.get_name().startswith(f"{prefix}/")
+                    for prefix in https_gzip_disabled_list
+                ),
+            )
+            if isinstance(repo, FileServerRepo)
+            else repo
+        )
+        http_repo = (
+            dc.replace(
+                repo,
+                force_gzip=any(
+                    repo.get_name().startswith(f"{prefix}/")
+                    for prefix in http_gzip_disabled_list
+                ),
+            )
+            if isinstance(repo, FileServerRepo)
+            else repo
+        )
+
+        quota_paths = bandwidth_quota_paths(repo)
+        if quota_paths:
+            https_bandwidth_quota_paths.extend(quota_paths)
+            if no_redir_http:
+                http_bandwidth_quota_paths.extend(quota_paths)
+
+        https_repos.append(https_repo)
+        if no_redir_http:
+            http_repos.append(http_repo)
+
+        subdomain = serve.get("subdomain")
+        if subdomain and first_site:
+            is_direct_sub = bool(quota_paths)
+            if subdomain_before_hooks is not None:
+                before_nodes = render_site_hooks(
+                    subdomain_before_hooks,
+                    is_direct_serve_subdomain=is_direct_sub,
+                )
+                after_nodes = render_site_hooks(
+                    subdomain_after_hooks or [],
+                    is_direct_serve_subdomain=is_direct_sub,
+                )
+                children = (
+                    (before_nodes + [BLANK_NODE] if before_nodes else [])
+                    + repo.as_subdomain()
+                    + [sjtug_mirror_id(site)]
+                    + ([BLANK_NODE] + after_nodes if after_nodes else [])
+                )
+            else:
+                subdomain_quota = (
+                    bandwidth_quota_policy() + [BLANK_NODE] if is_direct_sub else []
+                )
+                children = (
+                    waf_policy()
+                    + [BLANK_NODE]
+                    + subdomain_quota
+                    + repo.as_subdomain()
+                    + [sjtug_mirror_id(site)]
+                )
+            outer_nodes += [Node(subdomain, children)]
+
+    http_file_server_nodes = _render_consolidated_scheme_repos(
+        http_repos,
+        storage_container_dir=storage_container_dir,
+        yadex_addr=yadex_addr,
+        git_backend_addr=git_backend_addr,
+    )
+    https_file_server_nodes = _render_consolidated_scheme_repos(
+        https_repos,
+        storage_container_dir=storage_container_dir,
+        yadex_addr=yadex_addr,
+        git_backend_addr=git_backend_addr,
+    )
 
     # disable gzip for all proxy repos
     http_gzip_disabled = [
@@ -339,7 +725,6 @@ def cerberus_settings() -> list[Node]:
     large_file = Node(
         r"path_regexp \.(?:iso|exe|dmg|run|zip|tar|tgz|txz|raw|img|ova|vhd|grd|qcow2|7z)(?:\.gz|\.xz)?$"
     )
-    exclude_cerberus = Node("not path /qt /qt/*")
     browser_ua = [
         Node("header User-Agent *Mozilla*"),
         Node("header User-Agent *Opera*"),
@@ -356,12 +741,11 @@ def cerberus_settings() -> list[Node]:
                 Node("cerberus_endpoint"),
             ],
         ),
-        Node("@cerberus", [exclude_cerberus, large_file, *browser_ua, *addresses]),
+        Node("@cerberus", [large_file, *browser_ua, *addresses]),
         Node(
             "@except_cerberus_endpoint",
             [
                 Node("not path /.cerberus/*"),
-                exclude_cerberus,
                 Node("not", [large_file, *browser_ua, *addresses]),
             ],
         ),
@@ -381,54 +765,147 @@ def cerberus_settings() -> list[Node]:
     ]
 
 
-def build_root(base: str, config_yaml: dict, first_site: bool, site: str) -> Node:  # pyright: ignore[reportMissingTypeArgument]
+def build_root(
+    base: str,
+    config_yaml: dict,
+    first_site: bool,
+    site: str,
+    *,
+    site_hooks: dict | None = None,
+    upstreams: dict[str, str | None] | None = None,
+    extra_monitor_proxies: list[dict[str, str]] | None = None,
+    root_file_server: bool = False,
+    http_root_file_server: bool = False,
+    storage_container_dir: str = "/srv/mirror",
+    extra_site_nodes: list[Node] | None = None,
+) -> Node:  # pyright: ignore[reportMissingTypeArgument]
+    before_hooks = (site_hooks or {}).get("before_common", {})
+    after_hooks = (site_hooks or {}).get("after_common", {})
+    extra_nodes = extra_site_nodes or []
+    up = upstreams or {}
+    yadex_addr = YADEX_ADDR if "yadex" not in up else up.get("yadex")
     (
         no_redir_nodes,
         http_file_server_nodes,
         https_file_server_nodes,
         http_bandwidth_quota_paths,
         https_bandwidth_quota_paths,
-    ) = gen_repos(base, config_yaml["repos"], first_site, site)
+    ) = gen_repos(
+        base,
+        config_yaml["repos"],
+        first_site,
+        site,
+        subdomain_before_hooks=before_hooks.get("subdomain")
+        if site_hooks is not None
+        else None,
+        subdomain_after_hooks=after_hooks.get("subdomain")
+        if site_hooks is not None
+        else None,
+        upstreams=upstreams,
+        storage_container_dir=storage_container_dir,
+    )
 
-    https_quota = (
-        bandwidth_quota_policy(https_bandwidth_quota_paths)
-        if https_bandwidth_quota_paths
-        else []
-    )
-    https_main_children = (
-        waf_policy()
-        + [BLANK_NODE]
-        + https_quota
-        + [BLANK_NODE]
-        + common()
-        + [BLANK_NODE]
-    )
-    https_main_children += [sjtug_mirror_id(site)]  # SJTUG mirror ID header
-    https_main_children += cors("/mirrorz/*")  # mirrorz.org protocol support
-    https_main_children += [BLANK_NODE] + cerberus_settings()
-    https_main_children += [BLANK_NODE] + https_file_server_nodes
+    if site_hooks is not None:
+        https_before = render_site_hooks(
+            before_hooks.get("https", []),
+            direct_serve_paths=https_bandwidth_quota_paths,
+        )
+        https_after = render_site_hooks(
+            after_hooks.get("https", []),
+            direct_serve_paths=https_bandwidth_quota_paths,
+        )
+        https_main_children = (
+            (https_before + [BLANK_NODE] if https_before else [])
+            + common(
+                upstreams=upstreams,
+                extra_monitor_proxies=extra_monitor_proxies,
+                root_file_server=root_file_server,
+                storage_container_dir=storage_container_dir,
+            )
+            + [BLANK_NODE]
+            + [sjtug_mirror_id(site)]
+            + cors("/mirrorz/*")
+            + ([BLANK_NODE] + https_after if https_after else [])
+            + ([BLANK_NODE] + extra_nodes if extra_nodes else [])
+            + [BLANK_NODE]
+            + https_file_server_nodes
+        )
+    else:
+        https_quota = (
+            bandwidth_quota_policy(https_bandwidth_quota_paths)
+            if https_bandwidth_quota_paths
+            else []
+        )
+        https_main_children = (
+            waf_policy()
+            + [BLANK_NODE]
+            + https_quota
+            + [BLANK_NODE]
+            + common(
+                upstreams=upstreams,
+                root_file_server=root_file_server,
+                storage_container_dir=storage_container_dir,
+            )
+            + [BLANK_NODE]
+        )
+        https_main_children += [sjtug_mirror_id(site)]  # SJTUG mirror ID header
+        https_main_children += cors("/mirrorz/*")  # mirrorz.org protocol support
+        https_main_children += [BLANK_NODE] + cerberus_settings()
+        if extra_nodes:
+            https_main_children += [BLANK_NODE] + extra_nodes
+        https_main_children += [BLANK_NODE] + https_file_server_nodes
 
     # Local development listens on plain HTTP only. Reuse the full serving
     # configuration rather than generating an invalid https://:80 site.
     if is_local(base):
         return Node("", no_redir_nodes + [Node(f"http://{base}", https_main_children)])
 
-    http_quota = (
-        bandwidth_quota_policy(http_bandwidth_quota_paths)
-        if http_bandwidth_quota_paths
-        else []
-    )
-    http_main_children = (
-        waf_policy()
-        + [BLANK_NODE]
-        + http_quota
-        + [BLANK_NODE]
-        + common_http()
-        + [BLANK_NODE]
-    )
-    http_main_children += [sjtug_mirror_id(site)]  # SJTUG mirror ID header
-    http_main_children += [BLANK_NODE] + cerberus_settings()
-    http_main_children += [BLANK_NODE] + http_file_server_nodes
+    if site_hooks is not None:
+        http_before = render_site_hooks(
+            before_hooks.get("http", []),
+            direct_serve_paths=http_bandwidth_quota_paths,
+        )
+        http_after = render_site_hooks(
+            after_hooks.get("http", []),
+            direct_serve_paths=http_bandwidth_quota_paths,
+        )
+        http_main_children = (
+            (http_before + [BLANK_NODE] if http_before else [])
+            + common_http(
+                http_root_file_server=http_root_file_server,
+                storage_container_dir=storage_container_dir,
+                yadex_addr=yadex_addr,
+            )
+            + [BLANK_NODE]
+            + [sjtug_mirror_id(site)]
+            + ([BLANK_NODE] + http_after if http_after else [])
+            + ([BLANK_NODE] + extra_nodes if extra_nodes else [])
+            + [BLANK_NODE]
+            + http_file_server_nodes
+        )
+    else:
+        http_quota = (
+            bandwidth_quota_policy(http_bandwidth_quota_paths)
+            if http_bandwidth_quota_paths
+            else []
+        )
+        http_main_children = (
+            waf_policy()
+            + [BLANK_NODE]
+            + http_quota
+            + [BLANK_NODE]
+            + common_http(
+                http_root_file_server=http_root_file_server,
+                storage_container_dir=storage_container_dir,
+                yadex_addr=yadex_addr,
+            )
+            + [BLANK_NODE]
+        )
+        http_main_children += [sjtug_mirror_id(site)]  # SJTUG mirror ID header
+        http_main_children += [BLANK_NODE] + cerberus_settings()
+        if extra_nodes:
+            http_main_children += [BLANK_NODE] + extra_nodes
+        http_main_children += [BLANK_NODE] + http_file_server_nodes
     http_main_node = Node(f"http://{base}", http_main_children)
 
     https_main_node = Node(f"https://{base}", https_main_children)
@@ -436,51 +913,195 @@ def build_root(base: str, config_yaml: dict, first_site: bool, site: str) -> Nod
     return Node("", no_redir_nodes + [http_main_node] + [https_main_node])
 
 
-def rewrite_config(repo: dict[str, str], site: str):
-    serve_mode = repo.get("serve_mode", "default")
-    if repo.get("unified", "") == "proxy":
-        return {
-            "name": repo["name"],
-            "proxy_to": f"{BASES[site][0]}",
-            "serve_mode": "proxy",
-            "strip_prefix": False,
-        }
-    if serve_mode == "default" or serve_mode == "git":
-        name = repo["name"]
+def rewrite_config(repo: dict, site: str, bases_map: dict[str, list[str]] = BASES):
+    name = repo["name"]
+    serve = repo["serve"]
+    serve_mode = serve.get("mode", "default")
+    if (serve.get("unified") or "") == "proxy":
         return {
             "name": name,
-            "serve_mode": "redir",
-            "target": f"https://{BASES[site][0]}/{name}",
+            "serve": {
+                "mode": "proxy",
+                "proxy_to": f"{bases_map[site][0]}",
+                "strip_prefix": False,
+            },
         }
-    if serve_mode == "redir" or serve_mode == "redir_force":
+    if serve_mode in ("default", "git", "rsync_gateway"):
         return {
-            "name": repo["name"],
-            "serve_mode": serve_mode,
-            "target": repo["target"],
+            "name": name,
+            "serve": {
+                "mode": "redir",
+                "target": f"https://{bases_map[site][0]}/{name}",
+            },
+        }
+    if serve_mode in ("redir", "redir_force"):
+        return {
+            "name": name,
+            "serve": {
+                "mode": serve_mode,
+                "target": serve["target"],
+            },
         }
     if serve_mode == "mirror_intel":
-        return {"name": repo["name"], "serve_mode": serve_mode}
-    if serve_mode == "rsync_gateway":
-        name = repo["name"]
+        return {"name": name, "serve": {"mode": serve_mode}}
+    if serve_mode == "proxy":
         return {
             "name": name,
-            "serve_mode": "redir",
-            "target": f"https://{BASES[site][0]}/{name}",
+            "serve": {
+                "mode": "proxy",
+                "proxy_to": serve["proxy_to"],
+                "strip_prefix": serve.get("strip_prefix", False),
+            },
         }
-    if serve_mode == "proxy":
-        return {"name": repo["name"], "proxy_to": repo["proxy_to"]}
     return None
+
+
+def generate_site_artifacts(
+    site: str,
+    bases: list[str],
+    config_yaml: dict,
+    local_repos: list[str],
+    global_nodes: list[Node],
+    *,
+    site_hooks: dict | None = None,
+    upstreams: dict[str, str | None] | None = None,
+    extra_monitor_proxies: list[dict[str, str]] | None = None,
+    root_file_server: bool = False,
+    http_root_file_server: bool = False,
+    storage_container_dir: str = "/srv/mirror",
+    extra_site_nodes: list[Node] | None = None,
+) -> tuple[str, str, str]:
+    roots: list[Node] = [Node(" ", global_nodes)]
+    for idx, base in enumerate(bases):
+        roots.append(
+            build_root(
+                base,
+                config_yaml,
+                idx == 0,
+                site,
+                site_hooks=site_hooks,
+                upstreams=upstreams,
+                extra_monitor_proxies=extra_monitor_proxies,
+                root_file_server=root_file_server,
+                http_root_file_server=http_root_file_server,
+                storage_container_dir=storage_container_dir,
+                extra_site_nodes=extra_site_nodes,
+            )
+        )
+
+    # allow local access for health check
+    roots.append(Node("http://localhost", [Node("respond 204")]))
+    roots.append(Node("http://", [Node("abort")]))
+
+    csv_output = io.StringIO(newline="")
+    writer = csv.writer(csv_output, lineterminator="\n")
+    writer.writerow(["repo"])
+    writer.writerows(
+        [name]
+        for name in sorted(
+            {
+                "/" + repo["name"]
+                if repo["name"].startswith("git/")
+                else repo["name"].split("/", 1)[0]
+                for repo in config_yaml["repos"]
+            }
+        )
+    )
+    caddyfile = "\n\n".join(str(root) for root in roots) + "\n"
+    local_repositories = "\n".join(local_repos) + "\n"
+    return caddyfile, csv_output.getvalue(), local_repositories
+
+
+def run_spec(spec_path: str, output_dir: str) -> None:
+    with open(spec_path, "r") as fp:
+        spec = json.load(fp)
+
+    target_site = spec["site"]
+    sites_spec: dict[str, dict] = spec["sites"]
+    bases_map = {name: entry["bases"] for name, entry in sites_spec.items()}
+    site_order = spec.get("site_order", list(sites_spec.keys()))
+    storage_container_dir = spec.get("storage_container_dir")
+
+    site_configs: dict[str, dict] = {}
+    local_top_level_repos: dict[str, list[str]] = {}
+    for site_name in site_order:
+        site_configs[site_name] = load_site_config(sites_spec[site_name]["config"])
+        if site_name == target_site and storage_container_dir:
+            validate_config_storage_paths(
+                site_name, site_configs[site_name], storage_container_dir
+            )
+        local_top_level_repos[site_name] = local_repository_dirs(
+            site_configs[site_name]["repos"],
+            storage_container_dir if site_name == target_site else None,
+        )
+
+    rewritten_repos: dict[str, dict] = {}
+    for site_name in site_order:
+        for repo in site_configs[site_name]["repos"]:
+            name = repo["name"]
+            if name in rewritten_repos:
+                continue
+            if _repo_unified(repo) == "disable":
+                continue
+            rewritten_repo = rewrite_config(repo, site_name, bases_map=bases_map)
+            if rewritten_repo is not None:
+                rewritten_repos[name] = rewritten_repo
+
+    for site_name in site_order:
+        repos = site_configs[site_name]["repos"]
+        names = {repo["name"] for repo in repos}
+        for name, repo in rewritten_repos.items():
+            if name not in names:
+                repos.append(repo)
+
+    global_nodes = [node_from_spec(item) for item in spec["global_nodes"]]
+    extra_site_nodes = [
+        node_from_spec(item) for item in spec.get("extra_site_nodes", [])
+    ]
+    caddyfile, repositories_csv, local_repositories = generate_site_artifacts(
+        target_site,
+        bases_map[target_site],
+        site_configs[target_site],
+        local_top_level_repos[target_site],
+        global_nodes,
+        site_hooks=spec["site_hooks"],
+        upstreams=spec.get("upstreams"),
+        extra_monitor_proxies=spec.get("extra_monitor_proxies"),
+        root_file_server=bool(spec.get("root_file_server", False)),
+        http_root_file_server=bool(spec.get("http_root_file_server", False)),
+        storage_container_dir=storage_container_dir or "/srv/mirror",
+        extra_site_nodes=extra_site_nodes,
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, "Caddyfile"), "w") as fp:
+        fp.write(caddyfile)
+    with open(os.path.join(output_dir, "repositories.csv"), "w") as fp:
+        fp.write(repositories_csv)
+    with open(os.path.join(output_dir, "local-repositories.txt"), "w") as fp:
+        fp.write(local_repositories)
+    logger.info(
+        f"{output_dir}: generated Caddyfile, repositories.csv, local-repositories.txt"
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=DESC)
     parser.add_argument(
-        "-i", "--input", required=True, help="Input folder for lug's config.yaml."
+        "--spec",
+        help="Path to Nix-composed JSON spec file (writes Caddyfile, repositories.csv, local-repositories.txt into -o/--output).",
     )
     parser.add_argument(
-        "-o", "--output", required=True, help="Output folder for generated Caddyfiles."
+        "-i", "--input", help="Input folder for sisyphus's config.<site>.toml."
     )
-    parser.add_argument("-s", "--site", required=True, help="Site names.")
+    parser.add_argument(
+        "-o", "--output", help="Output folder for generated Caddyfiles."
+    )
+    parser.add_argument(
+        "--hosts-dir",
+        help="Hosts root directory (reads <dir>/mirror-<site>/config.toml and writes outputs alongside it).",
+    )
+    parser.add_argument("-s", "--site", help="Site names.")
     parser.add_argument(
         "-I",
         "--indent",
@@ -494,22 +1115,30 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     set_indent(args.indent)
+    if args.spec:
+        if not args.output:
+            parser.error("-o/--output is required with --spec")
+        run_spec(args.spec, args.output)
+        raise SystemExit(0)
+    if not args.site:
+        parser.error("-s/--site is required without --spec")
+    if not args.hosts_dir and not (args.input and args.output):
+        parser.error(
+            "either --hosts-dir or both -i/--input and -o/--output must be set"
+        )
 
     sites = args.site.split(",")
     site_configs = {}
     local_top_level_repos = {}
     for site in sites:
         logger.info(f"parsing config for {site}")
-        with open(f"{args.input}/config.{site}.yaml", "r") as fp:
-            content = fp.read().replace("\t", "")
-            site_configs[site] = yaml.load(content, Loader=yaml.FullLoader)
-            local_top_level_repos[site] = sorted(
-                {
-                    repo["name"].split("/", 1)[0]
-                    for repo in site_configs[site]["repos"]
-                    if repo.get("unified", "") != "disable"
-                }
-            )
+        input_path = _resolve_input_path(
+            args.hosts_dir if args.hosts_dir else args.input,
+            site,
+            hosts_dir=bool(args.hosts_dir),
+        )
+        site_configs[site] = load_site_config(input_path)
+        local_top_level_repos[site] = local_repository_dirs(site_configs[site]["repos"])
 
     logger.info("rewriting configs")
     rewritten_repos = {}
@@ -521,7 +1150,7 @@ if __name__ == "__main__":
             if name in rewritten_repos:
                 logger.info(f"duplicated entry found: {name}")
                 continue
-            if repo.get("unified", "") == "disable":
+            if _repo_unified(repo) == "disable":
                 continue
             rewritten_repo = rewrite_config(repo, site)
             if rewritten_repo is not None:
@@ -538,8 +1167,8 @@ if __name__ == "__main__":
         logger.info(
             f"{site}: {len(names)} local repos, {len(new_repo_names)} remote repos"
         )
-        logger.info(f"local repos: {str(sorted(names))}")
-        logger.info(f"remote repos: {str(sorted(new_repo_names))}")
+        logger.info(f"local repos: {sorted(names)!s}")
+        logger.info(f"remote repos: {sorted(new_repo_names)!s}")
 
     changed_outputs = []
 
@@ -547,6 +1176,7 @@ if __name__ == "__main__":
         logger.info(f"generating {site}")
 
         config_yaml = site_configs[site]
+        storage_dir = "/srv" if site == "local" else "/srv/mirror"
         roots = []
         roots.append(
             Node(
@@ -600,7 +1230,15 @@ if __name__ == "__main__":
         )
 
         for idx, base in enumerate(BASES[site]):
-            roots.append(build_root(base, config_yaml, idx == 0, site))
+            roots.append(
+                build_root(
+                    base,
+                    config_yaml,
+                    idx == 0,
+                    site,
+                    storage_container_dir=storage_dir,
+                )
+            )
 
         # allow local access for health check
         roots.append(Node("http://localhost", [Node("respond 204")]))
@@ -613,9 +1251,15 @@ if __name__ == "__main__":
             )
         )
 
-        output = f"{args.output}/Caddyfile.{site}"
-        repositories_csv = f"{args.output}/repositories.{site}.csv"
-        local_repositories_file = f"{args.output}/local-repositories.{site}.txt"
+        if args.hosts_dir:
+            host_dir = f"{args.hosts_dir}/mirror-{site}"
+            output = f"{host_dir}/Caddyfile"
+            repositories_csv = f"{host_dir}/repositories.csv"
+            local_repositories_file = f"{host_dir}/local-repositories.txt"
+        else:
+            output = f"{args.output}/Caddyfile.{site}"
+            repositories_csv = f"{args.output}/repositories.{site}.csv"
+            local_repositories_file = f"{args.output}/local-repositories.{site}.txt"
         csv_output = io.StringIO(newline="")
         writer = csv.writer(csv_output, lineterminator="\n")
         writer.writerow(["repo"])

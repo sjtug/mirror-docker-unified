@@ -1,4 +1,4 @@
 [project]
 name = "caddy-gen"
 version = "0.0.1"
-dependencies = ["loguru", "pyyaml", "typing-extensions"]
+dependencies = ["loguru", "typing-extensions"]

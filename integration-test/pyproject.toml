@@ -1,4 +1,0 @@
-[project]
-name = "integration-test"
-version = "0.0.1"
-dependencies = ["requests", "pytest"]

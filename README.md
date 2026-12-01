@@ -1,93 +1,63 @@
 # mirror-docker-unified
 
-Dockerfile for the all SJTUG mirror servers.
+Declarative Nix configurations (`system-manager` + `quadlet-nix` + `sops-nix`) and container definitions for all SJTUG mirror and monitoring hosts (`mirror-siyuan`, `mirror-zhiyuan`, `g-storage`).
 
-## Docs
+![Cluster Architecture](docs/images/arch-overview.png)
 
-![New Architecture](docs/images/new-arch.png)
+## Documentation
 
-For more information, refer to our [Wiki](https://github.com/sjtug/mirror-docker-unified/wiki).
+| Topic                                                                    | Description                                                                                                           |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| [`docs/deployment.md`](docs/deployment.md)                               | Builds, `deploy-rs` deployments, post-deploy verification, rollback & cleanup                                         |
+| [`docs/secrets.md`](docs/secrets.md)                                     | `sops-nix` key layout, PAT rotation, and host-local `/var/lib/mirror/` state                                          |
+| [`docs/mirror-host.md`](docs/mirror-host.md)                             | Mirror stack, build-time Caddy/gateway generation, WAF/quota plugins, `diskus`                                        |
+| [`docs/sisyphus-schema-packaging.md`](docs/sisyphus-schema-packaging.md) | Nix packaging & local `sisyphusSrc` override for the `sisyphus_schema` PyO3 Python binding                            |
+| [`docs/logging.md`](docs/logging.md)                                     | Edge NJU `mirrorz-log` pipeline and centralized `mirror-log-shipper` -> Loki                                          |
+| [`docs/monitoring.md`](docs/monitoring.md)                               | `g-storage` Prometheus, Alertmanager, Grafana, Blackbox, and host collectors                                          |
+| [`hosts/g-storage/README.md`](hosts/g-storage/README.md)                 | `g-storage` host profile entry point                                                                                  |
+| [`vector/README.md`](vector/README.md)                                   | Edge Caddy-to-`mirrorz-log` field and metric contract                                                                 |
+| [`docs/migration.md`](docs/migration.md)                                 | Historical `mirror-siyuan` cloud migration notes ([GitHub Wiki](https://github.com/sjtug/mirror-docker-unified/wiki)) |
 
-## Project structure & maintenance
+## Managed hosts
+
+| Host profile       | Host directory          | SSH target               | Role                                                                         |
+| ------------------ | ----------------------- | ------------------------ | ---------------------------------------------------------------------------- |
+| `.#mirror-siyuan`  | `hosts/mirror-siyuan/`  | `comonad@mirror-siyuan`  | `mirror.sjtu.edu.cn` mirror stack + local collectors                         |
+| `.#mirror-zhiyuan` | `hosts/mirror-zhiyuan/` | `comonad@mirror-zhiyuan` | `mirrors.sjtug.sjtu.edu.cn` mirror stack + local collector                   |
+| `.#g-storage`      | `hosts/g-storage/`      | `sjtug@g-storage`        | Prometheus/Grafana/Alertmanager/Loki/Vector monitoring stack + tgt collector |
+
+## Quick start
+
+Install Nix via <https://nixos.org/download/> or <https://lix.systems/install/>, then run:
+
+```sh
+make check                # Run full nix flake check (formatting, pre-commit, SOPS, deploy checks)
+make build-systems        # Build and validate all 3 systemConfigs + generators
+make deploy-g-storage     # Deploy g-storage via deploy-rs (magic rollback)
+make deploy-zhiyuan       # Deploy mirror-zhiyuan via deploy-rs
+make deploy-siyuan        # Deploy mirror-siyuan via deploy-rs
+make format               # Format repository with nix fmt
+make help                 # List all Make targets
+```
+
+## Repository layout
 
 ```sh
 .
-├── apache # apache dockerfile
-├── caddy
-├── caddy-gen # caddy configuration generator (for ./caddy)
-├── clash # clash dockerfile (for secured connection with monitor node)
-├── common # common network configuration
-├── data # caddy & lug backend dist
-├── docs # Documentation
-├── frontend # lug frontend (Next.js)
-├── gateway-gen # rsync-sjtug configuration generator (for ./rsync-gateway)
-├── git-backend # git backend
-├── integration-test # test
-├── lug # lug backend dockerfile
-├── mirror-intel # mirror-intel configuration
-├── monitor # g-storage monitoring configuration and collectors
-├── rsync-gateway
-├── rsyncd
-├── scripts
-├── secrets
-├── upstream
-└── vector # edge Caddy access-log forwarding configuration
+├── caddy             # local Caddyfile & shared Caddy WAF policy
+├── caddy-gen         # build-time Caddyfile / repositories generator
+├── common            # shared network config (gai.conf)
+├── docs              # topic documentation & architecture diagrams
+├── gateway-gen       # build-time rsync-gateway TOML generator
+├── git-backend       # git backend scripts & go-queue
+├── hosts             # per-host system-manager profiles (g-storage/, mirror-siyuan/, mirror-zhiyuan/)
+├── sisyphus          # shared Sisyphus worker scripts & SSH defaults
+├── mirror-intel      # mirror-intel config
+├── nix               # Nix packages, nix2container images, libraries & system-manager modules
+├── scripts           # collector & credential rotation CLIs
+├── secrets           # shared & maintainer SOPS secrets
+└── vector            # shared edge Caddy access-log forwarding config & check script
 ```
-
-Python version, treefmt, pre-commit configurations are controlled by `devshell.toml` with Nix flakes.
-
-See <https://nixos.org/download/> or <https://lix.systems/install/> for Nix installation manual.
-
-### Caddy access-log forwarding
-
-Caddy writes safely escaped native JSON to
-`./data/caddy/log/mirrorz/access.log`. The edge Vector service converts the
-nested Caddy event into the flat `mirrorz-log` schema and adds the site-specific
-`org` and `server` values from the Compose override. Production sends the
-events to the central collector with the shared mirror-host mTLS identity.
-Invalid Caddy JSON is excluded from downstream processing and written under
-`./data/vector/parse-errors-YYYY-MM-DD.log`. The exact forwarded field contract
-and intentionally omitted Nginx-only fields are documented in
-[`vector/README.md`](vector/README.md). Vector also exposes bounded
-per-repository request, successful-download-byte, and response-time metrics
-through authenticated `/monitor/vector/metrics`.
-
-Vector retains file checkpoints and an at-least-once 4 GiB disk buffer under
-`./data/vector`. Preserve that directory across container recreation. Validate
-the pinned edge configuration and its Caddy mapping with:
-
-```sh
-make vector-check
-```
-
-### Vector TLS credentials
-
-The Vector sink uses mutual TLS to send Caddy access logs to the central
-collector. The current deployment uses one shared `CN=sjtu` client identity for
-both mirror hosts. Install these host-local files before starting either
-production stack:
-
-```text
-/etc/mirrorz/vector/tls/ca.crt
-/etc/mirrorz/vector/tls/client.crt
-/etc/mirrorz/vector/tls/client.key
-```
-
-`docker-compose.yml` mounts `/etc/mirrorz/vector/tls` read-only into the Vector
-container. `vector/run.sh` loads the central sink only when all three files are
-readable, so missing forwarding credentials do not take down the local
-Prometheus metrics endpoint. The Siyuan and Zhiyuan Compose overrides set
-`VECTOR_REQUIRE_CENTRAL_FORWARDING=true`, so production startup fails closed
-when these files are absent. Keep the client key private (mode `0600`) and never
-commit these credentials to this repository. The current deployment uses the
-shared mirror-host client identity.
-
-### Monitoring operations
-
-The active g-storage stack, mirror-host collectors, dashboards, deployment
-commands, and current operational issues are documented in
-[`monitor/g-storage/README.md`](monitor/g-storage/README.md) and
-[`MAINTENANCE.md`](MAINTENANCE.md).
 
 ## License
 

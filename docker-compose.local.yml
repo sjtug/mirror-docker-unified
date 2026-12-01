@@ -3,33 +3,16 @@ services:
     volumes:
       - "/srv:/srv"
       - "./caddy/Caddyfile.local:/etc/caddy/Caddyfile:ro"
+  yadex:
+    volumes:
+      - "/srv:/srv/mirror:ro"
   vector:
     environment:
       VECTOR_ORG: sjtug
       VECTOR_SERVER: local
     volumes:
       - "./caddy/repositories.local.csv:/etc/vector/repositories.csv:ro"
-  lug:
+  sisyphus:
     volumes:
-      - "./lug/config.local.yaml:/config.local.yaml:ro"
-    command: -c /config.local.yaml
-  apache:
-    restart: unless-stopped
-    build:
-      context: ./apache
-    networks:
-      - ipv6-service-net
-    volumes:
-      - "/srv/disk2:/usr/local/apache2/htdocs:ro"
-    logging:
-      options:
-        max-size: "4M"
-        max-file: "20"
-    ulimits:
-      nofile:
-        soft: 80000
-        hard: 120000
-    mem_limit: 1G
-    memswap_limit: 1G
-    ports:
-      - 80:80
+      - "./sisyphus/config.local.toml:/config.local.toml:ro"
+    command: -c /config.local.toml

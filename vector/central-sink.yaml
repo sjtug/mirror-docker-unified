@@ -6,12 +6,14 @@ sinks:
     inputs: [normalize_logs]
     address: https://repo.nju.edu.cn:49544
     compression: true
-    # Central availability must not take down the local metrics exporter; the
-    # disk buffer retains events while delivery is unavailable.
+    # Central availability must not stall or take down the local Prometheus
+    # exporter sharing `normalize_logs`. Retain up to 4 GiB on disk while NJU
+    # is unreachable, then drop newest events instead of backpressuring the
+    # `caddy_files -> normalize_logs -> repo_metrics` pipeline.
     healthcheck:
       enabled: false
     acknowledgements:
-      enabled: true
+      enabled: false
     batch:
       max_events: 5000
       max_bytes: 8388608
@@ -19,7 +21,7 @@ sinks:
     buffer:
       type: disk
       max_size: 4294967296
-      when_full: block
+      when_full: drop_newest
     request:
       timeout_secs: 60
       concurrency: adaptive

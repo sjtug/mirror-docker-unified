@@ -1,0 +1,177 @@
+# Rsync filter rules for rsync://rsync.archive.debian.org/debian-archive/
+# Used with two-stage rsync (ubuntu-debian-rsync.sh) WITHOUT --delete-excluded:
+#   -  (hide + protect): skip on sender AND preserve existing local copy untouched
+#   H  (hide only):      skip on sender AND let Stage 2 --delete-after purge local copy
+
+# Local trace file maintained by this mirror
+- /project/trace/ftp
+
+# Upstream sync-in-progress markers
+H Archive-Update-in-Progress-*
+
+# Freeze pre-2017 historical trees (unchanged since 2012-2017; preserve local copies)
+- /debian-amd64/
+- /debian-backports/
+- /debian-non-US/
+- /debian-volatile/
+
+# Exclude multi-TB debug symbol trees (and purge any existing local copies in Stage 2)
+H /debian-debug/
+H /debian-security-debug/
+
+# Retain core architectures only: amd64, arm64, i386, all, source.
+# Hide and purge legacy/secondary architectures:
+# alpha, arm, armel, armhf, hppa, hurd-i386, ia64, kfreebsd-amd64, kfreebsd-i386,
+# m68k, mips, mipsel, mips64el, powerpc, ppc64el, s390, s390x, sh, sparc.
+
+H binary-alpha/
+H disks-alpha/
+H installer-alpha/
+H Contents-alpha*
+H Contents-udeb-alpha*
+H *_alpha.deb
+H *_alpha.udeb
+
+H binary-arm/
+H disks-arm/
+H installer-arm/
+H Contents-arm.*
+H Contents-udeb-arm.*
+H *_arm.deb
+H *_arm.udeb
+
+H binary-armel/
+H disks-armel/
+H installer-armel/
+H Contents-armel*
+H Contents-udeb-armel*
+H *_armel.deb
+H *_armel.udeb
+
+H binary-armhf/
+H disks-armhf/
+H installer-armhf/
+H Contents-armhf*
+H Contents-udeb-armhf*
+H *_armhf.deb
+H *_armhf.udeb
+
+H binary-hppa/
+H disks-hppa/
+H installer-hppa/
+H Contents-hppa*
+H Contents-udeb-hppa*
+H *_hppa.deb
+H *_hppa.udeb
+
+H binary-hurd-i386/
+H disks-hurd-i386/
+H installer-hurd-i386/
+H Contents-hurd-i386*
+H Contents-udeb-hurd-i386*
+H *_hurd-i386.deb
+H *_hurd-i386.udeb
+
+H binary-ia64/
+H disks-ia64/
+H installer-ia64/
+H Contents-ia64*
+H Contents-udeb-ia64*
+H *_ia64.deb
+H *_ia64.udeb
+
+H binary-kfreebsd-amd64/
+H disks-kfreebsd-amd64/
+H installer-kfreebsd-amd64/
+H Contents-kfreebsd-amd64*
+H Contents-udeb-kfreebsd-amd64*
+H *_kfreebsd-amd64.deb
+H *_kfreebsd-amd64.udeb
+
+H binary-kfreebsd-i386/
+H disks-kfreebsd-i386/
+H installer-kfreebsd-i386/
+H Contents-kfreebsd-i386*
+H Contents-udeb-kfreebsd-i386*
+H *_kfreebsd-i386.deb
+H *_kfreebsd-i386.udeb
+
+H binary-m68k/
+H disks-m68k/
+H installer-m68k/
+H Contents-m68k*
+H Contents-udeb-m68k*
+H *_m68k.deb
+H *_m68k.udeb
+
+H binary-mips/
+H disks-mips/
+H installer-mips/
+H Contents-mips.*
+H Contents-udeb-mips.*
+H *_mips.deb
+H *_mips.udeb
+
+H binary-mipsel/
+H disks-mipsel/
+H installer-mipsel/
+H Contents-mipsel*
+H Contents-udeb-mipsel*
+H *_mipsel.deb
+H *_mipsel.udeb
+
+H binary-mips64el/
+H disks-mips64el/
+H installer-mips64el/
+H Contents-mips64el*
+H Contents-udeb-mips64el*
+H *_mips64el.deb
+H *_mips64el.udeb
+
+H binary-powerpc/
+H disks-powerpc/
+H installer-powerpc/
+H Contents-powerpc*
+H Contents-udeb-powerpc*
+H *_powerpc.deb
+H *_powerpc.udeb
+
+H binary-ppc64el/
+H disks-ppc64el/
+H installer-ppc64el/
+H Contents-ppc64el*
+H Contents-udeb-ppc64el*
+H *_ppc64el.deb
+H *_ppc64el.udeb
+
+H binary-s390/
+H disks-s390/
+H installer-s390/
+H Contents-s390.*
+H Contents-udeb-s390.*
+H *_s390.deb
+H *_s390.udeb
+
+H binary-s390x/
+H disks-s390x/
+H installer-s390x/
+H Contents-s390x*
+H Contents-udeb-s390x*
+H *_s390x.deb
+H *_s390x.udeb
+
+H binary-sh/
+H disks-sh/
+H installer-sh/
+H Contents-sh*
+H Contents-udeb-sh*
+H *_sh.deb
+H *_sh.udeb
+
+H binary-sparc/
+H disks-sparc/
+H installer-sparc/
+H Contents-sparc*
+H Contents-udeb-sparc*
+H *_sparc.deb
+H *_sparc.udeb

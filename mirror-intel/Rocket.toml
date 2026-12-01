@@ -23,7 +23,8 @@ allow = [
 
 [default.endpoints]
 crates_io = "https://static.crates.io"
-dart_pub = "https://pub.flutter-io.cn"
+dart_pub = "https://pub.dev"
+dart_pub_local_path = "/srv/mirror/dart-pub"
 fedora_iot = "https://d2ju0wfl996cmc.cloudfront.net"
 fedora_ostree = "https://d2uk5hbyrobdzx.cloudfront.net"
 flathub = "https://dl.flathub.org/repo"
@@ -35,23 +36,21 @@ guix_bordeaux = "https://bordeaux.guix.gnu.org"
 homebrew_bottles = "https://homebrew.bintray.com"
 linuxbrew_bottles = "https://linuxbrew.bintray.com"
 nix_channels_store = "https://cache.nixos.org"
-pypi_packages = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages"
+pypi_packages = "https://files.pythonhosted.org/packages"
 pytorch_wheels = "https://download.pytorch.org/whl"
 astral_wheels = "https://wheels.astral.sh"
 rust_static = "https://static.rust-lang.org"
 sjtug_internal = "https://github.com/sjtug"
 opam_cache = "https://opam.ocaml.org/cache"
-pypi_simple = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
+pypi_simple = "https://pypi.org/simple"
 gradle_distribution = "https://services.gradle.org/distributions"
 overrides = [
   { name = "flutter", pattern = "https://storage.flutter-io.cn/", replace = "https://storage.googleapis.com/" },
 ]
 s3_only = [
-  "voidlinux/",
   "bioconductor/",
   "anaconda/",
   "wireshark/",
-  "macports/",
   "gimp/",
   "ghcup/",
   "elan/",

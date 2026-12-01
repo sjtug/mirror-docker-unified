@@ -1,0 +1,475 @@
+log_level = "info"
+
+[scheduler]
+poll_interval = "10s"
+concurrent_limit = 5
+checkpoint = "/data/checkpoint.json"
+
+# Prometheus metrics are exposed at http://<listen>/metrics
+[metrics]
+listen = ":8081"
+
+# Read-only status summary HTTP API (overridden by host systemd unit CLI flags)
+[api.public]
+listen = ":7001"
+
+[defaults.sync]
+retry = 5
+retry_interval = "1min"
+
+# ==============================================================================
+# Top-level served repositories (`serve.path` preserves /home/ftp/<repo> URLs
+# while `sync.path` targets the real canonical directory under pub/.mirror* so
+# rsync never overwrites relative top-level or sites/ symlinks).
+# ==============================================================================
+
+[repos.archlinux.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/archlinux/"
+interval = "4h"
+path = "/srv/mirror/pub/.mirror9/ftp.archlinux.org"
+
+[repos.archlinux.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "-6 --delay-updates --delete-excluded --exclude 'deltachat*'"
+
+[repos.archlinux.serve]
+path = "/srv/mirror/archlinux"
+no_redir_http = true
+
+[repos.centos-stream.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/centos-stream/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror1/rsync.stream.centos.org"
+
+[repos.centos-stream.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '/restricted' --exclude '*/debug/*' --exclude '*/.~tmp~/*' --exclude '*/ppc64le/*' --exclude '*.ppc64le.rpm' --exclude '*/alpha/*' --exclude '*.alpha.rpm' --exclude '*/ia64/*' --exclude '*.ia64.rpm' --exclude '*/ppc/*' --exclude '*.ppc.rpm' --exclude '*/s390/*' --exclude '*.s390.rpm' --exclude '*/s390x/*' --exclude '*.s390x.rpm'"
+
+[repos.centos-stream.serve]
+path = "/srv/mirror/centos-stream"
+no_redir_http = true
+
+[repos.debian.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp2.cn.debian.org/debian/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror1/ftp.debian.org/debian"
+
+[repos.debian.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "-6 --delay-updates --delete-excluded --exclude 'Archive-Update-in-Progress-*' --exclude 'project/trace/ftp' --exclude '/dists/bullseye*' --exclude '/dists/oldoldstable*' --exclude '/dists/Debian11*' --exclude '/zzz-dists/bullseye*' --exclude '/zzz-dists/oldoldstable*'"
+
+[repos.debian.serve]
+path = "/srv/mirror/debian"
+no_redir_http = true
+
+[repos.debian-cd.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://cdimage.debian.org/debian-cd/"
+interval = "1d"
+path = "/srv/mirror/pub/.mirror2/cdimage.debian.org"
+
+[repos.debian-cd.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*/alpha/*' --exclude '*/armel/*' --exclude '*/armhf/*' --exclude '*/hppa/*' --exclude '*/ia64/*' --exclude '*/mips*/*' --exclude '*/powerpc/*' --exclude '*/ppc64el/*' --exclude '*/s390*/*' --exclude '*/source/*' --exclude '*/sparc/*'"
+
+[repos.debian-cd.serve]
+path = "/srv/mirror/debian-cd"
+no_redir_http = true
+
+[repos.debian-security.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.security.debian.org/debian-security/"
+interval = "2h"
+path = "/srv/mirror/pub/.mirror2/security.debian.org"
+
+[repos.debian-security.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "-6 --delay-updates --delete-excluded --exclude '/dists/bullseye-security*' --exclude '/dists/oldoldstable-security*' --exclude '*/alpha/*' --exclude '*_alpha.deb' --exclude '*_alpha.udeb' --exclude '*/hppa/*' --exclude '*_hppa.deb' --exclude '*_hppa.udeb' --exclude '*/ia64/*' --exclude '*_ia64.deb' --exclude '*_ia64.udeb' --exclude '*/mips/*' --exclude '*_mips.deb' --exclude '*_mips.udeb' --exclude '*/mipsel/*' --exclude '*_mipsel.deb' --exclude '*_mipsel.udeb' --exclude '*/multi-arch/*' --exclude '*/powerpc/*' --exclude '*_powerpc.deb' --exclude '*_powerpc.udeb' --exclude '*/s390/*' --exclude '*_s390.deb' --exclude '*_s390.udeb' --exclude '*/sparc/*' --exclude '*_sparc.deb' --exclude '*_sparc.udeb'"
+
+[repos.debian-security.serve]
+path = "/srv/mirror/debian-security"
+no_redir_http = true
+
+[repos.deepin.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.deepin.com/deepin/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror9/packages.linuxdeepin.com"
+
+[repos.deepin.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.deepin.serve]
+path = "/srv/mirror/deepin"
+no_redir_http = true
+
+[repos.deepin-cd.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.deepin.com/releases/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror9/cdimage.linuxdeepin.com"
+
+[repos.deepin-cd.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '/20*'"
+
+[repos.deepin-cd.serve]
+path = "/srv/mirror/deepin-cd"
+no_redir_http = true
+
+[repos."fedora/epel".sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/epel/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror2/download.fedora.redhat.com/pub/fedora/epel"
+
+[repos."fedora/epel".sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*/ppc/*' --exclude '*/ppc.newkey/*' --exclude '*/ppc64/*' --exclude '*/ppc64.newkey/*' --exclude '*/ppc64le/*' --exclude '*/s390x/*' --exclude '*/testing/*' --exclude '*/debug/*'"
+
+[repos."fedora/epel".serve]
+path = "/srv/mirror/fedora/epel"
+no_redir_http = true
+
+[repos."fedora/linux".sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.kernel.org/fedora/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror2/download.fedora.redhat.com/pub/fedora/linux"
+
+[repos."fedora/linux".sync.env]
+ignore_vanish = true
+rsync_extra_flags = "-6 --delay-updates --delete-excluded --exclude '*/s390x/*' --exclude '*/armhfp/*' --exclude '*/ppc64le/*' --exclude '*/debug/*' --exclude '*/test/*' --exclude '*/testing/*'"
+
+[repos."fedora/linux".serve]
+path = "/srv/mirror/fedora/linux"
+no_redir_http = true
+
+[repos.linuxmint.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync-packages.linuxmint.com/packages/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror1/linuxmint"
+
+[repos.linuxmint.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.linuxmint.serve]
+path = "/srv/mirror/linuxmint"
+no_redir_http = true
+
+[repos.linuxmint-cd.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/linuxmint-cd/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror2/linuxmint-cd"
+
+[repos.linuxmint-cd.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude 'stable/7/*' --exclude 'stable/8/*' --exclude 'stable/9/*' --exclude 'stable/10/*' --exclude 'stable/1*' --exclude 'stable/20*'"
+
+[repos.linuxmint-cd.serve]
+path = "/srv/mirror/linuxmint-cd"
+no_redir_http = true
+
+[repos.mageia.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.kernel.org/mageia/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror1/mirrors.mageia.org"
+
+[repos.mageia.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*/devel/*' --exclude '*/debug/*' --exclude '*/i586/*' --exclude '*/*-i586/' --exclude '*/i686/*' --exclude '*/*-i686/' --exclude '*/*-alpha1-*/*' --exclude '*/*-beta1-*/*' --exclude '*/armv7hl/*' --exclude '*/SRPMS/*' --exclude '/distrib/3/*'"
+
+[repos.mageia.serve]
+path = "/srv/mirror/mageia"
+no_redir_http = true
+
+[repos.opensuse.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/opensuse/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror1/download.opensuse.org"
+
+[repos.opensuse.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*/.*' --exclude '*/ppc/*' --exclude '*/ppc64/*' --exclude '*/ppc64le/*' --exclude '*/s390x/*' --exclude '*/testing/*' --exclude '*/debug/*' --exclude '*/11.4/*' --exclude '*/12.1/*' --exclude '*/12.2/*' --exclude '*/12.3/*' --exclude '*/15.[0-5]/*' --exclude '*/15.[0-5]-test/*' --exclude '*/15.6-test/*'"
+
+[repos.opensuse.serve]
+path = "/srv/mirror/opensuse"
+no_redir_http = true
+
+# openvz (revived via ftp.fau.de)
+[repos.openvz.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp.fau.de/openvz/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror2/download.openvz.org"
+
+[repos.openvz.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.openvz.serve]
+path = "/srv/mirror/openvz"
+no_redir_http = true
+
+[repos.remi.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/remi/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror1/rpms.remirepo.net"
+
+[repos.remi.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*-debuginfo-*'"
+
+[repos.remi.serve]
+path = "/srv/mirror/remi"
+no_redir_http = true
+
+[repos.ubuntu.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/ubuntu/"
+interval = "4h"
+path = "/srv/mirror/pub/.mirror2/archive.ubuntu.com"
+
+[repos.ubuntu.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude 'Archive-Update-in-Progress-*' --exclude '/dists/trusty*' --exclude '/dists/xenial*' --exclude '/dists/bionic*' --exclude '/dists/focal*' --exclude '/dists/plucky*' --exclude '/dists/questing*'"
+
+[repos.ubuntu.serve]
+path = "/srv/mirror/ubuntu"
+no_redir_http = true
+
+[repos.ubuntu-cd.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://releases.ubuntu.com/releases/"
+interval = "6h"
+path = "/srv/mirror/pub/.mirror2/releases.ubuntu.com"
+
+[repos.ubuntu-cd.sync.env]
+rsync_extra_flags = "-6 --delay-updates --delete-excluded --exclude '/14.04*' --exclude '/trusty' --exclude '/.pool/ubuntu-14.04*' --exclude '/16.04*' --exclude '/xenial' --exclude '/.pool/ubuntu-16.04*' --exclude '/18.04*' --exclude '/bionic' --exclude '/.pool/ubuntu-18.04*' --exclude '/20.04*' --exclude '/focal' --exclude '/.pool/ubuntu-20.04*' --exclude '/25.10*' --exclude '/questing' --exclude '/.pool/ubuntu-25.10*'"
+
+[repos.ubuntu-cd.serve]
+path = "/srv/mirror/ubuntu-cd"
+no_redir_http = true
+
+# ==============================================================================
+# Synced /sites/* and /pub/* archives (served via /sites/*, /pub/*, and root
+# file_server browse; `serve.mode = "ignore"` avoids duplicate /<name> routes).
+# ==============================================================================
+
+[repos.apache.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.apache.org/apache-dist/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror2/www.apache.org"
+
+[repos.apache.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.apache.serve]
+mode = "ignore"
+unified = "disable"
+
+# cpan (revived via TUNA)
+[repos.cpan.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors.tuna.tsinghua.edu.cn/CPAN/"
+interval = "1d"
+path = "/srv/mirror/pub/.mirror1/ftp.cpan.org/pub/CPAN"
+
+[repos.cpan.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.cpan.serve]
+mode = "ignore"
+unified = "disable"
+
+# debian-archive (two-stage pruned sync via official rsync.archive.debian.org:
+# excludes debian-debug/debian-security-debug, freezes pre-2017 trees, retains amd64/arm64/i386/all/source)
+[repos.debian-archive.sync]
+type = "shell_script"
+script = "/worker-script/ubuntu-debian-rsync.sh"
+source = "rsync://rsync.archive.debian.org/debian-archive/"
+interval = "1w"
+path = "/srv/mirror/pub/.mirror2/archive.debian.org"
+
+[repos.debian-archive.sync.env]
+ignore_vanish = true
+rsync_filter_file = "/worker-script/debian-archive.filter"
+
+[repos.debian-archive.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.elrepo.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://elrepo.reloumirrors.net/elrepo/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror1/elrepo.org/linux"
+
+[repos.elrepo.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '/restricted'"
+
+[repos.elrepo.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.internet-drafts.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.ietf.org/internet-drafts/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror1/ftp.ietf.org/internet-drafts"
+
+[repos.internet-drafts.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.internet-drafts.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.knoppix.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp.uni-kl.de/knoppix/"
+interval = "1d"
+path = "/srv/mirror/sites/www.knoppix.org/knoppix"
+
+[repos.knoppix.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*-debuginfo-*'"
+
+[repos.knoppix.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.knoppix-dvd.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp.uni-kl.de/knoppix-dvd/"
+interval = "1d"
+path = "/srv/mirror/sites/www.knoppix.org/knoppix-dvd"
+
+[repos.knoppix-dvd.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*-debuginfo-*'"
+
+[repos.knoppix-dvd.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.openldap.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp.openldap.org/OpenLDAP-ftp/"
+interval = "1d"
+path = "/srv/mirror/pub/.mirror1/ftp.openldap.org/pub/OpenLDAP"
+
+[repos.openldap.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.openldap.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.rfc.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.ietf.org/rfc/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror1/ftp.rfc-editor.org/rfc"
+
+[repos.rfc.sync.env]
+rsync_extra_flags = "--delay-updates --delete-excluded"
+
+[repos.rfc.serve]
+mode = "ignore"
+unified = "disable"
+
+[repos.rpmfusion.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://download1.rpmfusion.org/rpmfusion/"
+interval = "12h"
+path = "/srv/mirror/pub/.mirror2/download1.rpmfusion.org"
+
+[repos.rpmfusion.sync.env]
+ignore_vanish = true
+rsync_extra_flags = "--delay-updates --delete-excluded --exclude '*/ppc/*' --exclude '*/ppc.newkey/*' --exclude '*/ppc64/*' --exclude '*/ppc64.newkey/*'"
+
+[repos.rpmfusion.serve]
+mode = "ignore"
+unified = "disable"
+
+# ==============================================================================
+# Serve-only archived / umbrella paths (ensures bandwidth_quota & metrics cover
+# /centos/*, /epel/*, /fedora/*, /pub/*, and /sites/* without double-counting in
+# mirror-repo-size-collector).
+# ==============================================================================
+
+# centos (archived static directory)
+[repos.centos.sync]
+type = "external"
+
+[repos.centos.serve]
+path = "/srv/mirror/centos"
+no_redir_http = true
+
+# epel (top-level symlink to fedora/epel)
+[repos.epel.sync]
+type = "external"
+
+[repos.epel.serve]
+path = "/srv/mirror/epel"
+no_redir_http = true
+unified = "disable"
+
+# fedora (umbrella directory containing linux/ and epel/)
+[repos.fedora.sync]
+type = "external"
+
+[repos.fedora.serve]
+path = "/srv/mirror/fedora"
+no_redir_http = true
+unified = "disable"
+
+# pub (umbrella directory containing iso/, software/, CPAN/, rfc/, etc.)
+[repos.pub.sync]
+type = "external"
+
+[repos.pub.serve]
+path = "/srv/mirror/pub"
+no_redir_http = true
+unified = "disable"
+
+# sites (umbrella directory containing legacy site-name symlinks)
+[repos.sites.sync]
+type = "external"
+
+[repos.sites.serve]
+path = "/srv/mirror/sites"
+no_redir_http = true
+unified = "disable"

@@ -2,8 +2,8 @@ SHELL := bash
 .ONESHELL:
 .SHELLFLAGS := -eu -o pipefail -c
 .DELETE_ON_ERROR:
-# MAKEFLAGS += --warn-undefined-variables
 MAKEFLAGS += --no-builtin-rules
+.DEFAULT_GOAL := help
 
 # Replace <TAB> usage with block character `>`
 ifeq ($(origin .RECIPEPREFIX), undefined)
@@ -11,19 +11,129 @@ ifeq ($(origin .RECIPEPREFIX), undefined)
 endif
 .RECIPEPREFIX = >
 
-# `make up/build DEV=1` to bypass config generation
-COMPOSE_TASK_DEPS := $(if $(DEV),,caddy-gen gateway-gen)
+NIX_FLAGS ?= --option warn-dirty false
+DEPLOY_RS ?= nix run $(NIX_FLAGS) .\#deploy --
+DEPLOY_FLAGS ?=
+SYSTEM_MANAGER ?= system-manager
 
-SUDO ?= sudo
-NIX_FLAGS ?= --accept-flake-config --option warn-dirty false
-G_STORAGE_DIR ?= monitor/g-storage
-G_STORAGE_COMPOSE = $(SUDO) nerdctl --address /run/containerd/containerd.sock --namespace default compose --project-directory $(G_STORAGE_DIR) --project-name docker-prometheus-grafana -f $(G_STORAGE_DIR)/docker-compose.yml
-G_STORAGE_SOPS_SSH_KEY_FILE ?= /etc/ssh/ssh_host_ed25519_key
-MIRROR_SITE ?=
+# Remote SSH deployment targets (override via env or `make deploy-siyuan SIYUAN_TARGET=...`).
+SIYUAN_TARGET ?= comonad@mirror-siyuan
+ZHIYUAN_TARGET ?= comonad@mirror-zhiyuan
+FTP_TARGET ?= comonad@mirror-ftp
+G_STORAGE_TARGET ?= sjtug@g-storage
 
+# Use `--ask-sudo-password` by default since `system-manager --target-host` runs
+# remote ssh without a TTY; override with `SUDO_FLAGS=--sudo` for NOPASSWD sudo.
+SUDO_FLAGS ?= --ask-sudo-password
+SSH_MUX_OPTS ?= -oControlMaster=auto -oControlPath=/tmp/sm-ssh-%C -oControlPersist=60s
+SM_SSH_FLAGS := $(foreach opt,$(SSH_MUX_OPTS),--ssh-option=$(opt))
+REMOTE_NIX_DAEMON ?= /nix/var/nix/profiles/default/bin/nix-daemon
 
-# Container images built with nix2container (see nix/containers.nix).
-NIX_IMAGES := caddy git-backend lug rsyncd rsync-gateway mirror-intel clash
+# Local Docker Compose development images (`make up-local`).
+NIX_IMAGES := caddy git-backend yadex sisyphus rsyncd rsync-gateway mirror-intel clash
+PYTHON_ENV = nix build $(NIX_FLAGS) .\#virtualenv-dev --print-out-paths --no-link
+
+# Generate build-*, dry-deploy-*, deploy-*, deploy-sm-*, register-*, and deploy-ssh-* targets per host.
+define mk_host_targets
+build-$(1):
+> nix build $$(NIX_FLAGS) --no-link .\#systemConfigs.$(2)
+
+dry-deploy-$(1):
+> $$(DEPLOY_RS) --dry-activate $$(DEPLOY_FLAGS) .\#$(2)
+
+deploy-$(1):
+> $$(DEPLOY_RS) $$(DEPLOY_FLAGS) .\#$(2)
+
+register-$(1):
+> $$(SYSTEM_MANAGER) register --flake .\#$(2) --target-host $$($(3)) $$(SUDO_FLAGS) $$(SM_SSH_FLAGS)
+
+deploy-sm-$(1):
+> $$(SYSTEM_MANAGER) switch --flake .\#$(2) --target-host $$($(3)) $$(SUDO_FLAGS) $$(SM_SSH_FLAGS)
+
+deploy-ssh-$(1):
+> path=$$$$(nix build $$(NIX_FLAGS) --no-link --print-out-paths .\#systemConfigs.$(2))
+> echo "==> built $$$$path"
+> NIX_SSHOPTS="$$(SSH_MUX_OPTS)" nix copy $$(NIX_FLAGS) --to "ssh-ng://$$($(3))?remote-program=$$(REMOTE_NIX_DAEMON)" "$$$$path"
+> ssh -t $$(SSH_MUX_OPTS) $$($(3)) "sudo $$$$path/bin/register-profile && sudo $$$$path/bin/activate"
+endef
+
+help:
+> @cat <<'EOF'
+> Validation & formatting:
+>   make check                  Run `nix flake check`
+>   make build-systems          Build all 3 systemConfigs + generators
+>   make g-storage-check        Build g-storage profile
+>   make vector-check           Validate edge Vector config & contract tests
+>   make format                 Format repository with `nix fmt`
+>
+> Remote SSH deployment (deploy-rs default, with magic rollback):
+>   make deploy-{siyuan,zhiyuan,g-storage}      Deploy a host via `deploy-rs`
+>   make deploy-all                             Deploy all 3 hosts via `deploy-rs`
+>   make dry-deploy-{siyuan,zhiyuan,g-storage}  Dry-activate a host via `deploy-rs`
+>   make build-{siyuan,zhiyuan,g-storage}       Build a single host profile locally
+>   make register-{siyuan,zhiyuan,g-storage}    Pre-copy & register via `system-manager`
+>   make deploy-sm-{siyuan,zhiyuan,g-storage}   Deploy via `system-manager --target-host`
+>   make deploy-ssh-{siyuan,zhiyuan,g-storage}  Deploy via `nix copy` + interactive `ssh -t` sudo
+>   make switch-local HOST=<name>               Activate locally on target host
+>
+> Helpers & local Docker Compose development:
+>   make caddy-gen-local        Regenerate caddy/Caddyfile.local
+>   make caddy-hash-password    Hash a password with the flake Caddy binary
+>   make caddy-reload           Reload Caddy inside rootful Podman on a mirror host
+>   make nix-images             Build & load local dev nix2container images
+>   make nix-image-frontend     Build & load frontend image (SITE=siyuan|zhiyuan)
+>   make rotate-git-credentials         Rotate SJTU GitLab PAT in secrets/mirrors/git-credentials.sops
+>   make rotate-git-credentials-dry-run Inspect current GitLab PAT metadata without rotating
+>   make up-local               Start local Docker Compose dev stack
+> EOF
+
+# --- Validation & formatting ---
+
+check:
+> nix flake check $(NIX_FLAGS)
+
+build-systems:
+> nix build $(NIX_FLAGS) --no-link \
+>   .\#systemConfigs.mirror-siyuan \
+>   .\#systemConfigs.mirror-zhiyuan \
+>   .\#systemConfigs.mirror-ftp \
+>   .\#systemConfigs.g-storage \
+>   .\#caddy-gen \
+>   .\#gateway-gen
+
+g-storage-check:
+> ./hosts/g-storage/scripts/check-configs.sh
+
+vector-check:
+> ./vector/check.sh
+
+format:
+> nix fmt
+
+# --- System Manager build & remote SSH deployment ---
+
+$(eval $(call mk_host_targets,siyuan,mirror-siyuan,SIYUAN_TARGET))
+$(eval $(call mk_host_targets,zhiyuan,mirror-zhiyuan,ZHIYUAN_TARGET))
+$(eval $(call mk_host_targets,ftp,mirror-ftp,FTP_TARGET))
+$(eval $(call mk_host_targets,g-storage,g-storage,G_STORAGE_TARGET))
+
+deploy-all:
+> $(DEPLOY_RS) $(DEPLOY_FLAGS) .
+
+switch-local:
+> test -n "$${HOST:-}" || { echo "Set HOST=mirror-siyuan|mirror-zhiyuan|mirror-ftp|g-storage" >&2; exit 2; }
+> $(SYSTEM_MANAGER) switch --flake .\#$$HOST --sudo
+
+# --- Helpers & local development ---
+
+caddy-hash-password:
+> nix run $(NIX_FLAGS) .\#caddy -- hash-password
+
+caddy-gen-local:
+> REPO_ROOT=$$PWD $$($(PYTHON_ENV))/bin/python3 caddy-gen/src/caddy-gen.py -i ./sisyphus -o ./caddy --site local
+
+caddy-reload:
+> sudo podman exec -w /etc/caddy $${CADDY_CONTAINER:-siyuan-caddy} caddy reload
 
 nix-images:
 > for img in $(NIX_IMAGES); do \
@@ -31,208 +141,25 @@ nix-images:
 >   nix run $(NIX_FLAGS) .\#image-$$img.copyToDockerDaemon; \
 > done
 
-# Frontend images are site-specific (PUBLIC_SITE_NAME is inlined at Astro
-# build time); both are tagged mirror-frontend:latest locally.
-nix-image-frontend-siyuan:
-> nix run $(NIX_FLAGS) .\#image-frontend-siyuan.copyToDockerDaemon
+nix-image-frontend:
+> nix run $(NIX_FLAGS) .\#image-frontend-$${SITE:-siyuan}.copyToDockerDaemon
 
-nix-image-frontend-zhiyuan:
-> nix run $(NIX_FLAGS) .\#image-frontend-zhiyuan.copyToDockerDaemon
+rotate-git-credentials:
+> nix run $(NIX_FLAGS) .\#rotate-gitlab-credentials -- $(ROTATE_FLAGS)
 
-vector-check:
-> ./scripts/check-vector.sh
+rotate-git-credentials-dry-run:
+> nix run $(NIX_FLAGS) .\#rotate-gitlab-credentials -- --dry-run $(ROTATE_FLAGS)
 
-# Python environment provided by the flake (uv2nix): .#virtualenv-dev
-PYTHON_ENV = nix build $(NIX_FLAGS) .\#virtualenv-dev --print-out-paths --no-link
+up-local: caddy-gen-local nix-images
+> docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
 
-caddy-gen:
-> REPO_ROOT=$$PWD $$($(PYTHON_ENV))/bin/python3 caddy-gen/src/caddy-gen.py -i ./ -o ./caddy --site siyuan,zhiyuan
-
-caddy-hash-password:
-> docker compose run --rm caddy caddy hash-password
-
-caddy-gen-local:
-> REPO_ROOT=$$PWD $$($(PYTHON_ENV))/bin/python3 caddy-gen/src/caddy-gen.py -i ./lug -o ./caddy --site local
-
-caddy-reload:
-> docker compose exec -w /etc/caddy caddy caddy reload
-
-format:
-> nix fmt
-
-integration-test:
-> venv=$$($(PYTHON_ENV)); REPO_ROOT=$$PWD; export REPO_ROOT; cd integration-test && $$venv/bin/pytest
-
-gateway-gen:
-> REPO_ROOT=$$PWD $$($(PYTHON_ENV))/bin/python3 gateway-gen/src/gateway-gen.py -i ./ -o ./rsync-gateway --site siyuan,zhiyuan
-
-up: $(COMPOSE_TASK_DEPS) nix-images
-> docker compose up -d
-
-up-siyuan: $(COMPOSE_TASK_DEPS) nix-images nix-image-frontend-siyuan
-> docker compose -f docker-compose.yml -f docker-compose.siyuan.yml up -d
-
-up-zhiyuan: $(COMPOSE_TASK_DEPS) nix-images nix-image-frontend-zhiyuan
-> docker compose -f docker-compose.yml -f docker-compose.zhiyuan.yml up -d
-
-
-
-
-
-g-storage-secrets:
-> # Use the deployment host's SSH host key explicitly; never rely on the
-> # invoking user's default age identity path.
-> export SOPS_AGE_SSH_PRIVATE_KEY_FILE=/etc/ssh/ssh_host_ed25519_key
-> test -r /etc/ssh/ssh_host_ed25519_key || {
->   echo "SOPS SSH identity is not readable: $(G_STORAGE_SOPS_SSH_KEY_FILE)" >&2
->   exit 1
-> }
-> if [ -f $(G_STORAGE_DIR)/g-storage.sops.env ]; then
->   sops -d --output $(G_STORAGE_DIR)/.env $(G_STORAGE_DIR)/g-storage.sops.env
->   chmod 600 $(G_STORAGE_DIR)/.env
-> fi
-> if [ -f $(G_STORAGE_DIR)/bot.sops.env ]; then
->   sops -d --output $(G_STORAGE_DIR)/bot.env $(G_STORAGE_DIR)/bot.sops.env
->   chmod 600 $(G_STORAGE_DIR)/bot.env
-> fi
-> if [ -f $(G_STORAGE_DIR)/xray/config.sops.json ]; then
->   sops -d --output $(G_STORAGE_DIR)/xray/config.json $(G_STORAGE_DIR)/xray/config.sops.json
->   chmod 600 $(G_STORAGE_DIR)/xray/config.json
-> fi
-
-
-g-storage-source-preflight: g-storage-secrets
-> @test -f $(G_STORAGE_DIR)/.env || { echo "Copy $(G_STORAGE_DIR)/.env.example to $(G_STORAGE_DIR)/.env and set deployment values" >&2; exit 1; }
-> @test -f $(G_STORAGE_DIR)/xray/config.json || { echo "Create $(G_STORAGE_DIR)/xray/config.json from the example or the existing host-local config" >&2; exit 1; }
-> @test "$$(stat -c %a $(G_STORAGE_DIR)/.env)" = 600 || { echo "$(G_STORAGE_DIR)/.env must have mode 0600" >&2; exit 1; }
-> @test "$$(stat -c %a $(G_STORAGE_DIR)/xray/config.json)" = 600 || { echo "$(G_STORAGE_DIR)/xray/config.json must have mode 0600" >&2; exit 1; }
-> if [ -e $(G_STORAGE_DIR)/bot.env ]; then
->   test "$$(stat -c %a $(G_STORAGE_DIR)/bot.env)" = 600 || { echo "$(G_STORAGE_DIR)/bot.env must have mode 0600" >&2; exit 1; }
-> fi
-
-
-g-storage-render: g-storage-source-preflight
-> cd $(G_STORAGE_DIR)
-> ./scripts/render-monitor-configs.py
-> ./scripts/render-prometheus-config.py
-
-
-g-storage-config: g-storage-render
-> $(G_STORAGE_COMPOSE) config --quiet
-
-
-g-storage-check:
-> nix develop $(NIX_FLAGS) -c $(G_STORAGE_DIR)/scripts/check-configs.sh
-
-
-g-storage-preflight: g-storage-check g-storage-config
-> $(SUDO) $(shell command -v nerdctl 2>/dev/null || printf nerdctl) --address /run/containerd/containerd.sock --namespace default network inspect metacubexd_default >/dev/null
-> @test -d /var/lib/mirror-monitor/textfile_collector || { echo "Run 'make g-storage-enable-collectors' first" >&2; exit 1; }
-> $(SUDO) systemctl is-enabled --quiet mirror-monitor-g-storage-textfile.timer
-> $(SUDO) systemctl is-active --quiet mirror-monitor-g-storage-textfile.timer
-
-
-g-storage-build: g-storage-config
-> $(G_STORAGE_COMPOSE) build grafana
-
-
-g-storage-up: g-storage-preflight
-> $(G_STORAGE_COMPOSE) up -d --no-build --pull never
-
-
-g-storage-ps:
-> $(G_STORAGE_COMPOSE) ps
-
-
-g-storage-logs:
-> $(G_STORAGE_COMPOSE) logs --tail=100 prometheus alertmanager blackbox-exporter node-exporter grafana loki vector
-
-
-g-storage-reload: g-storage-check g-storage-config
-> # Renderers replace files atomically, so recreate containers to refresh their bind mounts.
-> $(G_STORAGE_COMPOSE) up -d --force-recreate --no-build --pull never
-
-
-g-storage-collector-status:
-> $(SUDO) systemctl list-timers 'mirror-monitor-*-textfile.timer' --no-pager
-> $(SUDO) systemctl show mirror-monitor-g-storage-textfile.service \
->   -p Result -p ExecMainStatus -p ExecMainStartTimestamp --no-pager
-
-
-g-storage-install-collectors:
-> $(SUDO) install -d -m 0755 /var/lib/mirror-monitor/textfile_collector
-> $(SUDO) install -d -m 0755 /etc/mirror-monitor
-> if [ ! -e /etc/mirror-monitor/g-storage.env ]; then
->   $(SUDO) install -m 0644 $(G_STORAGE_DIR)/scripts/systemd/g-storage.env.example /etc/mirror-monitor/g-storage.env
-> fi
-> $(SUDO) install -m 0755 $(G_STORAGE_DIR)/scripts/mirror-monitor-collect-g-storage.sh /usr/local/sbin/mirror-monitor-collect-g-storage.sh
-> for unit in $(G_STORAGE_DIR)/scripts/systemd/*.{service,timer}; do
->   $(SUDO) install -m 0644 "$$unit" "/etc/systemd/system/$${unit##*/}"
-> done
-> # Repository sizes now run locally on the mirror hosts.
-> $(SUDO) systemctl disable --now mirror-monitor-repo-stats-textfile.timer 2>/dev/null || true
-> $(SUDO) systemctl stop mirror-monitor-repo-stats-textfile.service 2>/dev/null || true
-> $(SUDO) rm -f \
->   /etc/systemd/system/mirror-monitor-repo-stats-textfile.{service,timer} \
->   /usr/local/sbin/mirror-monitor-collect-repo-stats.sh \
->   /var/lib/mirror-monitor/textfile_collector/mirror_repo_stats_siyuan.prom \
->   /etc/mirror-monitor/ssh/mirror_siyuan_repo_stats \
->   /etc/mirror-monitor/ssh/mirror_siyuan_repo_stats.pub
-> $(SUDO) systemctl daemon-reload
-
-
-g-storage-enable-collectors: g-storage-install-collectors
-> $(SUDO) systemctl enable --now mirror-monitor-g-storage-textfile.timer
-> $(SUDO) systemctl start mirror-monitor-g-storage-textfile.service
-
-
-mirror-install-collectors: caddy-gen
-> case "$(MIRROR_SITE)" in siyuan|zhiyuan) ;; *) echo "Set MIRROR_SITE=siyuan or MIRROR_SITE=zhiyuan" >&2; exit 2 ;; esac
-> $(SUDO) systemctl cat node_exporter.service node_exporter.socket >/dev/null
-> grep -Fq -- '--collector.textfile.directory /var/lib/node_exporter/textfile_collector' /etc/sysconfig/node_exporter || {
->   echo "node_exporter is not configured for /var/lib/node_exporter/textfile_collector" >&2
->   exit 1
-> }
-> $(SUDO) install -d -m 0755 /var/lib/node_exporter/textfile_collector /etc/mirror-monitor
-> $(SUDO) install -m 0644 caddy/local-repositories.$(MIRROR_SITE).txt /etc/mirror-monitor/local-repositories.txt
-> $(SUDO) install -m 0755 $(G_STORAGE_DIR)/scripts/remote/mirror-repo-size-collector.py /usr/local/bin/mirror-repo-size-collector
-> for unit in $(G_STORAGE_DIR)/scripts/systemd/$(MIRROR_SITE)/mirror-repo-size-textfile.{service,timer}; do
->   $(SUDO) install -m 0644 "$$unit" "/etc/systemd/system/$${unit##*/}"
-> done
-> if [ "$(MIRROR_SITE)" = siyuan ]; then
->   $(SUDO) install -m 0755 $(G_STORAGE_DIR)/scripts/remote/mirror-siyuan-iscsi-metrics /usr/local/sbin/mirror-siyuan-iscsi-metrics
->   for unit in $(G_STORAGE_DIR)/scripts/systemd/siyuan/mirror-siyuan-iscsi-textfile.{service,timer}; do
->     $(SUDO) install -m 0644 "$$unit" "/etc/systemd/system/$${unit##*/}"
->   done
-> fi
-> # Remove the stale one-shot Docker-log collector output superseded by edge Vector.
-> $(SUDO) rm -f /var/lib/node_exporter/textfile_collector/mirror_caddy_repo_traffic.prom
-> $(SUDO) systemctl daemon-reload
-
-
-mirror-enable-collectors: mirror-install-collectors
-> timers=(mirror-repo-size-textfile.timer)
-> services=(mirror-repo-size-textfile.service)
-> if [ "$(MIRROR_SITE)" = siyuan ]; then
->   timers+=(mirror-siyuan-iscsi-textfile.timer)
->   services+=(mirror-siyuan-iscsi-textfile.service)
-> fi
-> $(SUDO) systemctl enable --now "$${timers[@]}"
-> $(SUDO) systemctl start --no-block "$${services[@]}"
-> $(SUDO) systemctl is-enabled --quiet node_exporter.socket
-> $(SUDO) systemctl is-active --quiet node_exporter.socket
-
-
-mirror-install-repo-size-collector: mirror-install-collectors
-
-
-mirror-enable-repo-size-collector: mirror-enable-collectors
-
-
-.PHONY: nix-images nix-image-frontend-siyuan nix-image-frontend-zhiyuan caddy-gen caddy-verify-config vector-check gateway-gen integration-test \
-  g-storage-secrets g-storage-source-preflight g-storage-render g-storage-config \
-  g-storage-check g-storage-preflight g-storage-build g-storage-up g-storage-ps \
-  g-storage-logs g-storage-reload g-storage-collector-status \
-  g-storage-install-collectors g-storage-enable-collectors \
-  mirror-install-collectors mirror-enable-collectors \
-  mirror-install-repo-size-collector mirror-enable-repo-size-collector
+.PHONY: help check build-systems g-storage-check vector-check format \
+  build-siyuan build-zhiyuan build-ftp build-g-storage \
+  dry-deploy-siyuan dry-deploy-zhiyuan dry-deploy-ftp dry-deploy-g-storage \
+  deploy-siyuan deploy-zhiyuan deploy-ftp deploy-g-storage deploy-all \
+  register-siyuan register-zhiyuan register-ftp register-g-storage \
+  deploy-sm-siyuan deploy-sm-zhiyuan deploy-sm-ftp deploy-sm-g-storage \
+  deploy-ssh-siyuan deploy-ssh-zhiyuan deploy-ssh-ftp deploy-ssh-g-storage \
+  switch-local caddy-hash-password caddy-gen-local caddy-reload \
+  nix-images nix-image-frontend \
+  rotate-git-credentials rotate-git-credentials-dry-run up-local

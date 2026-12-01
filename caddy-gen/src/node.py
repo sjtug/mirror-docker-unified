@@ -22,7 +22,7 @@ class Node:
         elif len(self.children) == 0:
             lines = self.name.split("\n")
             return (
-                "\n".join([INDENT * level + line for line in lines])
+                "\n".join([INDENT * level + line if line else "" for line in lines])
                 + self.comment_str()
             )
         else:
@@ -47,3 +47,24 @@ class Node:
 
 
 BLANK_NODE = Node()
+
+
+def node_from_spec(
+    item: str | dict,
+    substitutions: dict[str, str] | None = None,
+) -> Node:
+    """Deserialize a JSON AST entry (string leaf or `{name, children, comment}`) into a Node."""
+    subs = substitutions or {}
+
+    def apply_subs(value: str) -> str:
+        for key, replacement in subs.items():
+            value = value.replace(key, replacement)
+        return value
+
+    if isinstance(item, str):
+        return Node(apply_subs(item))
+    return Node(
+        apply_subs(item.get("name", "")),
+        [node_from_spec(child, subs) for child in item.get("children", [])],
+        apply_subs(item.get("comment", "")),
+    )

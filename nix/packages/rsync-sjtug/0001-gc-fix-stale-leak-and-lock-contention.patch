@@ -1,0 +1,326 @@
+diff --git a/rsync-core/src/s3.rs b/rsync-core/src/s3.rs
+index d436fd4..df2d935 100644
+--- a/rsync-core/src/s3.rs
++++ b/rsync-core/src/s3.rs
+@@ -1,3 +1,5 @@
++use std::time::Duration;
++
+ use eyre::Result;
+ use opendal::Operator;
+ use opendal::layers::{RetryLayer, TimeoutLayer, TracingLayer};
+@@ -20,8 +22,12 @@ pub fn build_operator(opts: &S3Opts) -> Result<Operator> {
+         .region(&opts.region)
+         .bucket(&opts.bucket);
+     Ok(Operator::new(builder)?
+-        .layer(TimeoutLayer::new())
+-        .layer(RetryLayer::new())
++        .layer(
++            TimeoutLayer::new()
++                .with_timeout(Duration::from_secs(60))
++                .with_io_timeout(Duration::from_secs(60)),
++        )
++        .layer(RetryLayer::new().with_max_times(5).with_jitter())
+         .layer(TracingLayer)
+         .finish())
+ }
+diff --git a/rsync-gc/src/main.rs b/rsync-gc/src/main.rs
+index 8d150c6..416526b 100644
+--- a/rsync-gc/src/main.rs
++++ b/rsync-gc/src/main.rs
+@@ -18,12 +18,14 @@ use rsync_core::pg_lock::PgLock;
+ use rsync_core::s3::{S3Opts, build_operator};
+ 
+ use crate::opts::Opts;
+-use crate::pg::{hashes_to_remove, mark_stale, remove_revisions};
++use crate::pg::{hashes_to_remove_batch, mark_stale, remove_revisions};
+ use crate::s3::bulk_delete_objs;
+ 
+ #[global_allocator]
+ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ 
++const STALE_REV_BATCH: usize = 8;
++
+ mod opts;
+ mod pg;
+ mod s3;
+@@ -51,16 +53,30 @@ async fn main() -> Result<()> {
+     let op = build_operator(&S3Opts::from(&opts))?;
+ 
+     info!("marking stale indices...");
+-    let stale_revs = mark_stale(namespace, opts.keep, opts.partial, &*pool).await?;
+-    info!(?stale_revs, "marked as stale");
+-
+-    info!("querying stale objects...");
+-    let hashes = hashes_to_remove(namespace, &*pool).await?;
+-
+-    bulk_delete_objs(&op, &opts, &hashes).await?;
+-    info!("deleted {} objects", hashes.len());
+-
+-    remove_revisions(&stale_revs, &*pool).await?;
++    let plan = mark_stale(namespace, opts.keep, opts.partial, &*pool).await?;
++    info!(
++        stale_count = plan.stale_revs.len(),
++        keep_count = plan.keep_revs.len(),
++        stale_revs = ?plan.stale_revs,
++        "stale revisions to collect"
++    );
++
++    if plan.stale_revs.is_empty() {
++        info!("no stale revisions to remove");
++    } else {
++        for batch in plan.stale_revs.chunks(STALE_REV_BATCH) {
++            info!(?batch, "querying stale objects for batch...");
++            let hashes = hashes_to_remove_batch(batch, &plan.keep_revs, &*pool).await?;
++
++            if !hashes.is_empty() {
++                bulk_delete_objs(&op, &opts, &hashes).await?;
++            }
++            info!(?batch, deleted = hashes.len(), "deleted objects for batch");
++
++            remove_revisions(batch, &*pool).await?;
++            info!(?batch, "removed stale revisions batch");
++        }
++    }
+ 
+     system_guard.unlock().await?;
+     ns_guard.unlock().await?;
+diff --git a/rsync-gc/src/pg.rs b/rsync-gc/src/pg.rs
+index 4c8eb4a..2f352c7 100644
+--- a/rsync-gc/src/pg.rs
++++ b/rsync-gc/src/pg.rs
+@@ -1,32 +1,67 @@
+ use eyre::Result;
+-use itertools::{Either, Itertools};
+-use sqlx::{Acquire, Postgres};
++use sqlx::{Acquire, FromRow, Postgres};
+ use tracing::instrument;
+ 
+ use rsync_core::pg::RevisionStatus;
+ 
+-/// Calculate all th hashes in stale indices that are not in either alive or partial indices.
++/// Revisions partitioned into stale ones to remove and active ones to retain.
++#[derive(Debug, Clone)]
++pub struct StalePlan {
++    pub stale_revs: Vec<i32>,
++    pub keep_revs: Vec<i32>,
++}
++
++/// Calculate all hashes in a batch of stale revisions that are not referenced by any kept
++/// (live or partial) revision.
++///
++/// Using explicit revision arrays lets PostgreSQL use `objects_revision_filename_idx`
++/// instead of scanning the entire `objects` table.
+ ///
+ /// # Errors
+ /// Returns error if db query fails.
+ #[instrument(skip(db))]
+-pub async fn hashes_to_remove<'a>(
+-    namespace: &str,
++pub async fn hashes_to_remove_batch<'a>(
++    stale_revs: &[i32],
++    keep_revs: &[i32],
+     db: impl Acquire<'a, Database = Postgres>,
+ ) -> Result<Vec<[u8; 20]>> {
+-    Ok(sqlx::query_file!("../sqls/hashes_to_remove.sql", namespace)
+-        .map(|row| row.blake2b.try_into().expect("blake2b length"))
+-        .fetch_all(&mut *db.acquire().await?)
+-        .await?)
++    if stale_revs.is_empty() {
++        return Ok(Vec::new());
++    }
++
++    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
++        r#"
++        SELECT blake2b
++        FROM objects
++        WHERE revision = ANY($1::int[])
++          AND blake2b IS NOT NULL
++        EXCEPT
++        SELECT blake2b
++        FROM objects
++        WHERE revision = ANY($2::int[])
++          AND blake2b IS NOT NULL
++        "#,
++    )
++    .bind(stale_revs)
++    .bind(keep_revs)
++    .fetch_all(&mut *db.acquire().await?)
++    .await?;
++
++    Ok(rows
++        .into_iter()
++        .map(|h| h.try_into().expect("blake2b length"))
++        .collect())
+ }
+ 
+-/// Set live indices to stale according to the policy stated below.
+-/// Return the indices that are set to stale.
++/// Set excess live/partial revisions to stale according to the policy stated below.
++/// Returns ALL stale revisions for the namespace (both pre-existing and newly marked)
++/// along with the remaining active (live + partial) revisions to retain.
+ ///
+ /// # Policy
+ /// 1. Remove all partial indices before the last live index.
+ /// 2. Keep at most `keep_partial` partial indices after the last live index.
+ /// 3. Keep at most `keep_live` live indices.
++/// 4. Also drain any pre-existing `stale` revisions left behind by interrupted GC runs.
+ ///
+ /// # Errors
+ /// Returns error if db query fails.
+@@ -36,7 +71,8 @@ pub async fn mark_stale<'a>(
+     keep_live: usize,
+     keep_partial: usize,
+     db: impl Acquire<'a, Database = Postgres>,
+-) -> Result<Vec<i32>> {
++) -> Result<StalePlan> {
++    #[derive(FromRow)]
+     struct Revision {
+         revision: i32,
+         status: RevisionStatus,
+@@ -44,46 +80,49 @@ pub async fn mark_stale<'a>(
+ 
+     let mut tx = db.begin().await?;
+ 
+-    // Lock the table to prevent concurrent read/write because there's a time gap between
+-    // we read revisions and we update them.
+-    sqlx::query!("LOCK TABLE revisions IN ACCESS EXCLUSIVE MODE")
+-        .execute(&mut *tx)
+-        .await?;
+-
+-    let revisions = sqlx::query_as!(
+-        Revision,
++    // Lock only this repository's revision rows instead of taking a table-wide
++    // ACCESS EXCLUSIVE lock on `revisions`, which otherwise blocks all other
++    // namespaces and rsync-gateway reads whenever any slow GC query is active.
++    let revisions: Vec<Revision> = sqlx::query_as(
+         r#"
+-        SELECT revision, status AS "status: _"
++        SELECT revision, status
+         FROM revisions
+-        WHERE repository in (SELECT id FROM repositories WHERE name = $1)
++        WHERE repository IN (SELECT id FROM repositories WHERE name = $1)
+         ORDER BY revision DESC
++        FOR UPDATE
+         "#,
+-        namespace
+     )
++    .bind(namespace)
+     .fetch_all(&mut *tx)
+     .await?;
+ 
+-    let (live_revs, partial_revs): (Vec<_>, Vec<_>) = revisions
+-        .into_iter()
+-        .filter(|r| r.status == RevisionStatus::Live || r.status == RevisionStatus::Partial)
+-        .partition_map(|r| {
+-            if r.status == RevisionStatus::Live {
+-                Either::Left(r.revision)
+-            } else {
+-                Either::Right(r.revision)
+-            }
+-        });
++    let mut live_revs = Vec::new();
++    let mut partial_revs = Vec::new();
++    let mut existing_stale_revs = Vec::new();
++    for r in revisions {
++        match r.status {
++            RevisionStatus::Live => live_revs.push(r.revision),
++            RevisionStatus::Partial => partial_revs.push(r.revision),
++            RevisionStatus::Stale => existing_stale_revs.push(r.revision),
++        }
++    }
+ 
+     // Remove all partial indices before the last live index.
+     // No partial index will be removed if there's no live index.
+     let last_live_rev = live_revs.first().copied().unwrap_or_default();
+-    let mut to_stale_revs: Vec<_> = partial_revs
++    let mut to_stale_revs: Vec<i32> = partial_revs
+         .iter()
+         .filter(|r| **r < last_live_rev)
+         .copied()
+         .collect();
+ 
+     // Keep at most `keep_partial` partial indices after the last live index.
++    let mut keep_revs: Vec<i32> = partial_revs
++        .iter()
++        .filter(|r| **r >= last_live_rev)
++        .take(keep_partial)
++        .copied()
++        .collect();
+     to_stale_revs.extend(
+         partial_revs
+             .iter()
+@@ -92,23 +131,35 @@ pub async fn mark_stale<'a>(
+     );
+ 
+     // Keep at most `keep_live` live indices.
++    keep_revs.extend(live_revs.iter().take(keep_live).copied());
+     to_stale_revs.extend(live_revs.into_iter().skip(keep_live));
+ 
+-    // Set the indices to stale.
+-    sqlx::query!(
+-        r#"
+-        UPDATE revisions
+-        SET status = $1
+-        WHERE revision = ANY($2::int[])
+-        "#,
+-        RevisionStatus::Stale as _,
+-        &to_stale_revs
+-    )
+-    .execute(&mut *tx)
+-    .await?;
++    if !to_stale_revs.is_empty() {
++        // Set the newly stale indices to stale.
++        sqlx::query(
++            r#"
++            UPDATE revisions
++            SET status = $1
++            WHERE revision = ANY($2::int[])
++            "#,
++        )
++        .bind(RevisionStatus::Stale)
++        .bind(&to_stale_revs)
++        .execute(&mut *tx)
++        .await?;
++    }
+ 
+     tx.commit().await?;
+-    Ok(to_stale_revs)
++
++    let mut all_stale_revs = existing_stale_revs;
++    all_stale_revs.extend(to_stale_revs);
++    all_stale_revs.sort_unstable();
++    all_stale_revs.dedup();
++
++    Ok(StalePlan {
++        stale_revs: all_stale_revs,
++        keep_revs,
++    })
+ }
+ 
+ /// Remove given revisions.
+@@ -119,6 +170,9 @@ pub async fn remove_revisions<'a>(
+     stale_revs: &[i32],
+     db: impl Acquire<'a, Database = Postgres>,
+ ) -> Result<()> {
++    if stale_revs.is_empty() {
++        return Ok(());
++    }
+     sqlx::query!(
+         r#"
+         DELETE FROM revisions
+diff --git a/rsync-gc/src/s3.rs b/rsync-gc/src/s3.rs
+index ba210fc..5d3297b 100644
+--- a/rsync-gc/src/s3.rs
++++ b/rsync-gc/src/s3.rs
+@@ -9,9 +9,9 @@ use rsync_core::utils::ToHex;
+ 
+ use crate::opts::Opts;
+ 
+-const ITER_BATCH: usize = 1000;
++const ITER_BATCH: usize = 200;
+ 
+-const DELETE_CONN: usize = 16;
++const DELETE_CONN: usize = 4;
+ 
+ pub async fn bulk_delete_objs(op: &Operator, opts: &Opts, hashes: &[[u8; 20]]) -> Result<()> {
+     let prefix = &opts.s3_prefix;

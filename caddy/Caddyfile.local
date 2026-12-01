@@ -42,7 +42,7 @@ http://:80 {
 		max_request_body_size 1048576
 		log_severity info
 		log_json
-		log_path {$CADDY_WAF_LOG_PATH:/var/log/caddy/mirrorz/waf.log}
+		log_path {$CADDY_WAF_LOG_PATH:/var/log/caddy/waf/waf.log}
 		redact_sensitive_data
 	}
 
@@ -91,15 +91,36 @@ http://:80 {
 		}
 	}
 
+	handle /sisyphus/* {
+		@allow_sisyphus_summary {
+			method GET HEAD OPTIONS
+			path /sisyphus/v1/manager/summary
+		}
+		handle @allow_sisyphus_summary {
+			reverse_proxy sisyphus:7001 {
+				header_down Access-Control-Allow-Origin *
+				header_down Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+			}
+		}
+		handle {
+			respond 403
+		}
+	}
+
 	handle /lug/* {
-		reverse_proxy /lug/* lug:7001 {
-			header_down Access-Control-Allow-Origin *
-			header_down Access-Control-Request-Method GET
+		@allow_lug_summary {
+			method GET HEAD OPTIONS
+			path /lug/v1/manager/summary
 		}
-		@reject_lug_api {
-			path /lug/v1/admin/*
+		handle @allow_lug_summary {
+			reverse_proxy sisyphus:7001 {
+				header_down Access-Control-Allow-Origin *
+				header_down Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+			}
 		}
-		respond @reject_lug_api 403
+		handle {
+			respond 403
+		}
 	}
 
 	handle /monitor/* {
@@ -112,8 +133,11 @@ http://:80 {
 		handle_path /monitor/cadvisor/* {
 			reverse_proxy cadvisor:8080
 		}
+		handle_path /monitor/sisyphus/* {
+			reverse_proxy sisyphus:8081
+		}
 		handle_path /monitor/lug/* {
-			reverse_proxy lug:8081
+			reverse_proxy sisyphus:8081
 		}
 		handle_path /monitor/mirror-intel/* {
 			reverse_proxy mirror-intel:8000
@@ -129,12 +153,6 @@ http://:80 {
 			reverse_proxy 127.0.0.1:2019 {
 				header_up Host localhost:2019
 			}
-		}
-		handle_path /monitor/docker-gcr/* {
-			reverse_proxy siyuan-gcr-registry:5001
-		}
-		handle_path /monitor/docker-registry/* {
-			reverse_proxy siyuan-docker-registry:5001
 		}
 	}
 
@@ -153,7 +171,6 @@ http://:80 {
 		cerberus_endpoint
 	}
 	@cerberus {
-		not path /qt /qt/*
 		path_regexp \.(?:iso|exe|dmg|run|zip|tar|tgz|txz|raw|img|ova|vhd|grd|qcow2|7z)(?:\.gz|\.xz)?$
 		header User-Agent *Mozilla*
 		header User-Agent *Opera*
@@ -163,7 +180,6 @@ http://:80 {
 	}
 	@except_cerberus_endpoint {
 		not path /.cerberus/*
-		not path /qt /qt/*
 		not {
 			path_regexp \.(?:iso|exe|dmg|run|zip|tar|tgz|txz|raw|img|ova|vhd|grd|qcow2|7z)(?:\.gz|\.xz)?$
 			header User-Agent *Mozilla*
@@ -184,23 +200,33 @@ http://:80 {
 	@gzip_enabled
 	encode @gzip_enabled gzip zstd
 
-	redir /test /test/ 301
-	handle /test/* {
-		file_server browse {
-			root /srv
-			hide .*
+	@static_repo_slash path /test /TEST
+	redir @static_repo_slash {http.request.uri.path}/ 301
+	@static_repos path /test/* /TEST/*
+	handle @static_repos {
+		route {
+			@hidden path */.*
+			respond @hidden 404
+			file_server {
+				root /srv
+				hide .*
+				pass_thru
+			}
+			@yadex_dir {
+				method GET HEAD
+				file {
+					root /srv
+					try_files {path}/
+				}
+			}
+			handle @yadex_dir {
+				@dir_no_slash not path */
+				redir @dir_no_slash {http.request.uri.path}/ 308
+				rewrite * {http.request.uri.path}
+				reverse_proxy yadex:8880
+			}
+			respond 404
 		}
-		@hidden path */.*
-		respond @hidden 404
-	}
-	redir /TEST /TEST/ 301
-	handle /TEST/* {
-		file_server browse {
-			root /srv
-			hide .*
-		}
-		@hidden path */.*
-		respond @hidden 404
 	}
 }
 

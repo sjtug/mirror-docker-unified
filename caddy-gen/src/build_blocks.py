@@ -1,3 +1,4 @@
+from config import DEFAULT_BROWSE_FILE_LIMIT
 from node import Node
 
 
@@ -75,7 +76,7 @@ def waf_policy() -> list[Node]:
                 Node("max_request_body_size 1048576"),
                 Node("log_severity info"),
                 Node("log_json"),
-                Node("log_path {$CADDY_WAF_LOG_PATH:/var/log/caddy/mirrorz/waf.log}"),
+                Node("log_path {$CADDY_WAF_LOG_PATH:/var/log/caddy/waf/waf.log}"),
                 Node("redact_sensitive_data"),
             ],
         )
@@ -90,6 +91,101 @@ def hidden(exclude: str = "") -> list[Node]:
         ]
     else:
         return [Node("@hidden path */.*"), Node("respond @hidden 404")]
+
+
+def browse_block(file_limit: int = DEFAULT_BROWSE_FILE_LIMIT) -> Node:
+    return Node("browse", [Node(f"file_limit {file_limit}")])
+
+
+def yadex_route_children(
+    root_dir: str,
+    yadex_addr: str,
+    *,
+    show_hidden_paths: str = "",
+    force_gzip_paths: list[str] | None = None,
+    extra_directives: list[Node] | None = None,
+    serve_root: bool = False,
+) -> list[Node]:
+    """Build ordered `route` children serving files via sendfile and directories via yadex."""
+    route_children: list[Node] = []
+    if force_gzip_paths:
+        route_children.append(
+            Node(f"@static_force_gzip path {' '.join(force_gzip_paths)}")
+        )
+        route_children.append(Node("encode @static_force_gzip gzip zstd"))
+
+    if show_hidden_paths:
+        route_children.append(Node(f"@show_hidden path {show_hidden_paths}"))
+        route_children.append(
+            Node(
+                "handle @show_hidden",
+                [Node("file_server", [Node(f"root {root_dir}")])],
+            )
+        )
+
+    route_children.extend(hidden(show_hidden_paths))
+    if extra_directives:
+        route_children.extend(extra_directives)
+    route_children.append(
+        Node(
+            "file_server",
+            [
+                Node(f"root {root_dir}"),
+                Node("hide .*"),
+                Node("pass_thru"),
+            ],
+        )
+    )
+    if serve_root:
+        # Caddy's `file` matcher with `try_files {path}/` does not match `/`
+        # because `{path}/` expands to `//` (empty relative path inside root).
+        # `file_server` above still serves `/index.html` if present before this runs.
+        route_children.append(
+            Node(
+                "@yadex_root",
+                [
+                    Node("method GET HEAD"),
+                    Node("path /"),
+                ],
+            )
+        )
+        route_children.append(
+            Node(
+                "handle @yadex_root",
+                [
+                    Node("rewrite * /"),
+                    Node(f"reverse_proxy {yadex_addr}"),
+                ],
+            )
+        )
+    route_children.append(
+        Node(
+            "@yadex_dir",
+            [
+                Node("method GET HEAD"),
+                Node(
+                    "file",
+                    [
+                        Node(f"root {root_dir}"),
+                        Node("try_files {path}/"),
+                    ],
+                ),
+            ],
+        )
+    )
+    route_children.append(
+        Node(
+            "handle @yadex_dir",
+            [
+                Node("@dir_no_slash not path */"),
+                Node("redir @dir_no_slash {http.request.uri.path}/ 308"),
+                Node("rewrite * {http.request.uri.path}"),
+                Node(f"reverse_proxy {yadex_addr}"),
+            ],
+        )
+    )
+    route_children.append(Node("respond 404"))
+    return [Node("route", route_children)]
 
 
 def log() -> list[Node]:

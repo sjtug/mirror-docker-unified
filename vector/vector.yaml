@@ -17,7 +17,7 @@ sources:
   caddy_files:
     type: file
     include:
-      - /var/log/caddy/mirrorz/*.log
+      - /var/log/caddy/mirrorz/access*.log
     read_from: beginning
     max_line_bytes: 262144
     glob_minimum_cooldown_ms: 1000
@@ -77,7 +77,7 @@ transforms:
     source: |
       payload = parse_json!(string!(.message))
       url = to_string(payload.url) ?? ""
-      if url == "/" || starts_with(url, "/monitor/") || starts_with(url, "/lug/") {
+      if url == "/" || starts_with(url, "/monitor/") || starts_with(url, "/sisyphus/") || starts_with(url, "/lug/") {
         abort
       }
 

@@ -1,0 +1,31 @@
+TELEGRAM_BOT_TOKEN: ENC[AES256_GCM,data:qVg19GBFQTztHSia+OuwPrI4T6SGBPxufa5xaI/jqaSbAZMx2d1KitQzl7C0ow==,iv:+Ri5PD6eWmucvs2XeHAY4hN5tpmdg5BM8PSGFOW4wOE=,tag:8UGgNGBgSTU3LlqQ+Ha1ew==,type:str]
+TELEGRAM_CHAT_ID: ENC[AES256_GCM,data:yXiNB1l+BbLMml4=,iv:GpPwLHtkAVc4J22bx246a80o6G9LJm7MmQlOvnAPnuY=,tag:gKpT/9Thzz4JOZhHnOmj2Q==,type:str]
+TELEGRAM_PROXY_URL: ENC[AES256_GCM,data:zYP0AT41/ukcK9i/HJKsiKat,iv:q9Q3SrFVDGYpMCdDqd6Rb1t2QC8oeUCHgbcRRYU9oiY=,tag:rG8gxLxWPOKHc7OBQULMIg==,type:str]
+sops:
+    age:
+        - enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IHNzaC1lZDI1NTE5IEs1L0JtZyBsZVho
+            VWlQNDN1Y1BGak1sTnN1YWJabjFuY1ovL3JiOERtMWhtME95bml3CnlUU1pxM0h6
+            QUd2Nkx0anJLR0NsU21xSWJkVXVGRC9ETjNHWElxOUFkdVEKLS0tIERjQml0eG84
+            ZG1Ra1JvYlhGN1ZqVXlXMEs1aVByUU5OSHNwQjlxWncyeU0KgLfY8lE2re6ifSym
+            MrgjFvlD1QqULsuGKFVsNaaKiU/vjTrTeoCq+PaSe4IFmm2QIWNQGEbU8YcQO1L1
+            DvPnSQ==
+            -----END AGE ENCRYPTED FILE-----
+          recipient: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF+qSGGWUP03xS6iwFXnK3Z1N6gez+pfexZ30/IYaODC
+    lastmodified: "2026-11-21T08:42:24Z"
+    mac: ENC[AES256_GCM,data:QCmwP5U6tbaKC5e6kPZuh4/uP3wLKVSIW7Zemegi3Mvo/PazeGJxljRCEatpLDe+Mt7+K7fuwpbnj0AljKrFakn3lT8mH6XKxqyGBid4bU7xiGGPLryExo5Vk87/bgqX1LKKuq7WEH3a4b3WRxh0sAU/FtvGexhlYPNKWoZRXqU=,iv:wpX+JnstPeuAp79ZaMDLzVSpt5yOujqV/lYoaZ4gafs=,tag:zQEuIx6fbjxxVtBUVSHmtA==,type:str]
+    pgp:
+        - created_at: "2026-11-21T08:42:24Z"
+          enc: |-
+            -----BEGIN PGP MESSAGE-----
+
+            hF4D20fca9RCO2ISAQdA4zi0Facy0HCKrDMydF4KViZdY62bBiCo0NNWInc7yzQw
+            O1HpunARscRGSr9VGXTlvBkcKF6Ro/WyyMSQZH1a7F1IjJ1r2YckbCBDa3on5pj7
+            0l4BFL6V/oOVDI3hBd+aMzaprkiMC0nzOcQHLOcEPOPaP0RAX7OONcOW36cgsthk
+            soeLi+Ul9L4GmrXAJ8C4qTmuDbaiaMpVxdvkHzO5qcjyi2l4c1qxbx9Qr3efT3YQ
+            =tGfm
+            -----END PGP MESSAGE-----
+          fp: 325DDF45FB5894D98A0B306BDB47DC6BD4423B62
+    unencrypted_suffix: _unencrypted
+    version: 3.13.1

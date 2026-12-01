@@ -1,18 +1,66 @@
 keys:
-  - &pgp_comonad 3E56B57EF635A7B1946A6F5706F17A16A93651EE
+  # comonad's CanoKey (F1D0 01313BD1)
+  - &pgp_comonad 325DDF45FB5894D98A0B306BDB47DC6BD4423B62
   # SSH host keys let each deployment host decrypt its own runtime secrets.
   - &age_siyuan ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGBdPNKrwOLfk/BEvblIzpz5tQOR7xvYxd9LuvYOPwdJ
   - &age_zhiyuan ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO6e1G0t5aD0b4BcLiovR1kN4Dc2Z6Y11yPg6iiCpLIT
+  - &age_ftp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGl8copBMHEwSic2oFGkNzKpme9FSfGAxG+bNGgcdIvA
   - &age_g_storage ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF+qSGGWUP03xS6iwFXnK3Z1N6gez+pfexZ30/IYaODC
 
 creation_rules:
-  - path_regex: ^secrets/[^/]+\.sops\.(env|json|ya?ml)$
+  # Per-host runtime secrets (maintainer PGP + that host's SSH host key only).
+  - path_regex: ^hosts/mirror-siyuan/.+\.sops(\.[^/]+)?$
     pgp:
       - *pgp_comonad
-  - path_regex: ^monitor/g-storage/.+\.sops(\.(env|json|ya?ml))?$
+    age:
+      - *age_siyuan
+
+  - path_regex: ^hosts/mirror-zhiyuan/.+\.sops(\.[^/]+)?$
+    pgp:
+      - *pgp_comonad
+    age:
+      - *age_zhiyuan
+
+  - path_regex: ^hosts/mirror-ftp/.+\.sops(\.[^/]+)?$
+    pgp:
+      - *pgp_comonad
+    age:
+      - *age_ftp
+
+  - path_regex: ^hosts/g-storage/.+\.sops(\.[^/]+)?$
+    pgp:
+      - *pgp_comonad
+    age:
+      - *age_g_storage
+
+  # Shared runtime secrets for all managed hosts (mirror-siyuan + mirror-zhiyuan + mirror-ftp + g-storage).
+  - path_regex: ^secrets/shared/.+\.sops(\.[^/]+)?$
     pgp:
       - *pgp_comonad
     age:
       - *age_siyuan
       - *age_zhiyuan
+      - *age_ftp
       - *age_g_storage
+
+  # Log-shipper endpoint shared across all mirror hosts (including mirror-ftp).
+  - path_regex: ^secrets/mirrors/log-shipper\.sops\.yaml$
+    pgp:
+      - *pgp_comonad
+    age:
+      - *age_siyuan
+      - *age_zhiyuan
+      - *age_ftp
+
+  # Shared runtime secrets for S3/Git mirror hosts (mirror-siyuan + mirror-zhiyuan).
+  - path_regex: ^secrets/mirrors/.+\.sops(\.[^/]+)?$
+    pgp:
+      - *pgp_comonad
+    age:
+      - *age_siyuan
+      - *age_zhiyuan
+
+  # Maintainer / workstation-only secrets.
+  - path_regex: ^secrets/[^/]+\.sops(\.[^/]+)?$
+    pgp:
+      - *pgp_comonad

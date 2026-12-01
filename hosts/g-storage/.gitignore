@@ -1,0 +1,10 @@
+.env
+bot.env
+runtime/
+.backup/
+docker-compose.override.yml
+*.bak
+*.swp
+*.swo
+node_exporter/textfile_collector/*.prom
+__pycache__/

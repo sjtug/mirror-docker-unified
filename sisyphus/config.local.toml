@@ -1,0 +1,33 @@
+log_level = "info"
+
+[scheduler]
+poll_interval = "10s"
+concurrent_limit = 5
+checkpoint = "/data/checkpoint.json"
+
+# Prometheus metrics are exposed at http://<listen>/metrics
+[metrics]
+listen = ":8081"
+
+# Full HTTP API (summary + admin) for local standalone/Compose development
+[api.admin]
+listen = ":7001"
+
+[defaults.sync]
+retry = 5
+retry_interval = "1min"
+
+[repos.test.sync]
+type = "shell_script"
+script = "/worker-script/test.sh"
+interval = "1h"
+path = "/srv/test"
+
+[repos.TEST]
+disabled = true
+
+[repos.TEST.sync]
+type = "external"
+
+[repos.TEST.serve]
+path = "/srv/TEST"

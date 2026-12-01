@@ -1,0 +1,672 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "ClickHouse OLAP log analytics for Caddy HTTP access logs, WAF/BanDream/Cerberus security events, Sisyphus sync worker runs, mirror stack service logs, and MergeTree compression ratios on g-storage.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "panels": [],
+      "title": "ClickHouse Storage & Compression (mirror_logs)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "description": "Active MergeTree table disk usage, uncompressed bytes, compression ratio, row counts, and active parts under /data/sjtug/clickhouse.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "auto", "inspect": true }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "compressed_bytes" },
+            "properties": [{ "id": "unit", "value": "bytes" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "uncompressed_bytes" },
+            "properties": [{ "id": "unit", "value": "bytes" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 1 },
+      "id": 2,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  table,\n  sum(rows) AS rows,\n  count() AS active_parts,\n  sum(bytes_on_disk) AS compressed_bytes,\n  sum(data_uncompressed_bytes) AS uncompressed_bytes,\n  round(sum(data_uncompressed_bytes) / nullIf(sum(data_compressed_bytes), 0), 2) AS compression_ratio\nFROM system.parts\nWHERE active AND database = 'mirror_logs'\nGROUP BY table\nORDER BY compressed_bytes DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Table Storage Footprint & Compression Ratio",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 8 },
+      "id": 3,
+      "panels": [],
+      "title": "Caddy HTTP Access Analytics",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
+      "id": 4,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n  toStartOfInterval(ts, INTERVAL $__interval_s second) AS time,\n  concat(host, ' ', toString(intDiv(status, 100)), 'xx') AS metric,\n  count() / $__interval_s AS req_per_sec\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(user_agent, ${search:singlequote}) > 0)\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Requests/s by Host & Status Class",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "Bps" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+      "id": 5,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n  toStartOfInterval(ts, INTERVAL $__interval_s second) AS time,\n  host AS metric,\n  sum(size) / $__interval_s AS bytes_per_sec\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(user_agent, ${search:singlequote}) > 0)\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Response Throughput by Host",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "bytes" },
+            "properties": [{ "id": "unit", "value": "bytes" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 17 },
+      "id": 6,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  host,\n  replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS ip,\n  count() AS requests,\n  sum(size) AS bytes,\n  countIf(status >= 400) AS err_4xx_5xx,\n  any(user_agent) AS sample_ua\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(user_agent, ${search:singlequote}) > 0)\nGROUP BY host, client_ip\nORDER BY bytes DESC\nLIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Top 25 Client IPs by Downloaded Bytes",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "bytes" },
+            "properties": [{ "id": "unit", "value": "bytes" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 17 },
+      "id": 7,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  host,\n  repo,\n  count() AS requests,\n  uniqHLL12(client_ip) AS unique_ips,\n  sum(size) AS bytes,\n  round(quantile(0.95)(duration_ms), 1) AS p95_ms\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(user_agent, ${search:singlequote}) > 0)\nGROUP BY host, repo\nORDER BY bytes DESC\nLIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Top 25 Repositories by Bytes & Unique IPs",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "description": "Recent Caddy HTTP access log samples matching Host, Repo, Client IP / CIDR, and Search filters.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "auto", "inspect": true }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "size" },
+            "properties": [{ "id": "unit", "value": "bytes" }]
+          }
+        ]
+      },
+      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 26 },
+      "id": 16,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  ts,\n  host,\n  replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS ip,\n  method,\n  status,\n  size,\n  duration_ms,\n  repo,\n  uri,\n  cerberus_sec,\n  user_agent\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(user_agent, ${search:singlequote}) > 0)\nORDER BY ts DESC\nLIMIT 200",
+          "refId": "A"
+        }
+      ],
+      "title": "Recent Matching Caddy Access Requests",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 35 },
+      "id": 8,
+      "panels": [],
+      "title": "WAF, BanDream, Bandwidth Quota & Cerberus Security Events",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 9,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n  toStartOfInterval(ts, INTERVAL $__interval_s second) AS time,\n  concat(component, ':', if(action != '', action, level)) AS metric,\n  count() AS events\nFROM mirror_logs.caddy_security_events\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(component IN (${component:singlequote}), $component)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0 OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(rule_id, ${search:singlequote}) > 0 OR positionCaseInsensitive(reason, ${search:singlequote}) > 0)\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Security Events by Component & Action",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 10,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n  toStartOfInterval(ts, INTERVAL $__interval_s second) AS time,\n  concat(host, ' ', cerberus_sec) AS metric,\n  count() AS responses\nFROM mirror_logs.caddy_access\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(repo IN (${repo:singlequote}), $repo)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND cerberus_sec != ''\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Cerberus Access Verdicts (Cerberus-Sec Header)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 44 },
+      "id": 11,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  component,\n  action,\n  rule_id,\n  reason,\n  count() AS events,\n  uniqHLL12(client_ip) AS unique_ips\nFROM mirror_logs.caddy_security_events\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(component IN (${component:singlequote}), $component)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0 OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(rule_id, ${search:singlequote}) > 0 OR positionCaseInsensitive(reason, ${search:singlequote}) > 0)\nGROUP BY component, action, rule_id, reason\nORDER BY events DESC\nLIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Top WAF / BanDream / Cerberus Rules & Reasons",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 44 },
+      "id": 12,
+      "options": { "showHeader": true },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n  host,\n  component,\n  replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', '') AS ip,\n  count() AS events,\n  any(action) AS sample_action,\n  any(rule_id) AS sample_rule,\n  any(uri) AS sample_uri\nFROM mirror_logs.caddy_security_events\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(component IN (${component:singlequote}), $component)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0 OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(rule_id, ${search:singlequote}) > 0 OR positionCaseInsensitive(reason, ${search:singlequote}) > 0)\nGROUP BY host, component, client_ip\nORDER BY events DESC\nLIMIT 25",
+          "refId": "A"
+        }
+      ],
+      "title": "Top Security Event Client IPs",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 53 },
+      "id": 13,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 2,
+          "rawSql": "SELECT\n  ts AS timestamp,\n  concat('[', component, if(action != '', concat(':', action), ''), '] ', replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), ' ', method, ' ', uri, if(message != '', concat(' — ', message), '')) AS body,\n  level,\n  host,\n  component,\n  action,\n  rule_id,\n  reason,\n  status\nFROM mirror_logs.caddy_security_events\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(component IN (${component:singlequote}), $component)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (\n    ${client_ip:singlequote} = ''\n    OR (toIPv6OrNull(${client_ip:singlequote}) IS NOT NULL AND client_ip = toIPv6OrDefault(${client_ip:singlequote}))\n    OR (position(${client_ip:singlequote}, '/') > 0 AND isIPAddressInRange(replaceRegexpOne(IPv6NumToString(client_ip), '^::ffff:', ''), if(position(${client_ip:singlequote}, '/') > 0, ${client_ip:singlequote}, '0.0.0.0/0')))\n  )\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0 OR positionCaseInsensitive(uri, ${search:singlequote}) > 0 OR positionCaseInsensitive(rule_id, ${search:singlequote}) > 0 OR positionCaseInsensitive(reason, ${search:singlequote}) > 0)\nORDER BY ts DESC\nLIMIT 500",
+          "refId": "A"
+        }
+      ],
+      "title": "Recent Security Events (WAF / BanDream / Cerberus)",
+      "type": "logs"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 63 },
+      "id": 14,
+      "panels": [],
+      "title": "Sisyphus Sync Worker Logs",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "description": "Ephemeral sisyphus-sync@*.service container logs filtered by Host, Worker, Level, and Search.",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 64 },
+      "id": 15,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 2,
+          "rawSql": "SELECT\n  ts AS timestamp,\n  concat('[', worker, '] ', message) AS body,\n  level,\n  host,\n  worker,\n  invocation_id\nFROM mirror_logs.sisyphus_sync_logs\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(worker IN (${worker:singlequote}), $worker)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0)\nORDER BY ts DESC\nLIMIT 500",
+          "refId": "A"
+        }
+      ],
+      "title": "Sisyphus Sync Worker Logs",
+      "type": "logs"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 74 },
+      "id": 17,
+      "panels": [],
+      "title": "Mirror Service Logs (journald)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 0,
+            "showPoints": "never",
+            "stacking": { "mode": "normal" }
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 75 },
+      "id": 18,
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n  toStartOfInterval(ts, INTERVAL $__interval_s second) AS time,\n  concat(service, ':', level) AS metric,\n  count() AS lines\nFROM mirror_logs.service_logs\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(service IN (${service:singlequote}), $service)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0)\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Service Log Volume by Service & Level",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "ClickHouse"
+      },
+      "description": "Mirror stack journald service logs (caddy non-cerberus, sisyphus, rsync-gateway, mirror-intel, frontend, git-backend, mihomo, vector, cadvisor) filtered by Host, Service, Level, and Search.",
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 82 },
+      "id": 19,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "ClickHouse"
+          },
+          "editorType": "sql",
+          "format": 2,
+          "rawSql": "SELECT\n  ts AS timestamp,\n  concat('[', service, '] ', message) AS body,\n  level,\n  host,\n  service,\n  unit,\n  invocation_id\nFROM mirror_logs.service_logs\nWHERE $__timeFilter(ts)\n  AND $__conditionalAll(host IN (${host:singlequote}), $host)\n  AND $__conditionalAll(service IN (${service:singlequote}), $service)\n  AND $__conditionalAll(level IN (${level:singlequote}), $level)\n  AND (${search:singlequote} = '' OR positionCaseInsensitive(message, ${search:singlequote}) > 0)\nORDER BY ts DESC\nLIMIT 500",
+          "refId": "A"
+        }
+      ],
+      "title": "Mirror Service Logs",
+      "type": "logs"
+    }
+  ],
+  "refresh": "1m",
+  "schemaVersion": 39,
+  "tags": ["mirror", "clickhouse", "logs", "waf", "cerberus"],
+  "templating": {
+    "list": [
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "hide": 0,
+        "includeAll": true,
+        "label": "Host",
+        "multi": true,
+        "name": "host",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          {
+            "selected": false,
+            "text": "mirror-siyuan",
+            "value": "mirror-siyuan"
+          },
+          {
+            "selected": false,
+            "text": "mirror-zhiyuan",
+            "value": "mirror-zhiyuan"
+          },
+          { "selected": false, "text": "mirror-ftp", "value": "mirror-ftp" }
+        ],
+        "query": "mirror-siyuan,mirror-zhiyuan,mirror-ftp",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "ClickHouse"
+        },
+        "definition": "SELECT DISTINCT repo FROM mirror_logs.caddy_access WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY repo",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Repo",
+        "multi": true,
+        "name": "repo",
+        "options": [],
+        "query": {
+          "editorType": "sql",
+          "rawSql": "SELECT DISTINCT repo FROM mirror_logs.caddy_access WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY repo"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "hide": 0,
+        "includeAll": true,
+        "label": "Security Component",
+        "multi": true,
+        "name": "component",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          { "selected": false, "text": "waf", "value": "waf" },
+          { "selected": false, "text": "bandream", "value": "bandream" },
+          {
+            "selected": false,
+            "text": "bandwidth_quota",
+            "value": "bandwidth_quota"
+          },
+          { "selected": false, "text": "cerberus", "value": "cerberus" }
+        ],
+        "query": "waf,bandream,bandwidth_quota,cerberus",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "ClickHouse"
+        },
+        "definition": "SELECT DISTINCT worker FROM mirror_logs.sisyphus_sync_logs WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY worker",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Worker",
+        "multi": true,
+        "name": "worker",
+        "options": [],
+        "query": {
+          "editorType": "sql",
+          "rawSql": "SELECT DISTINCT worker FROM mirror_logs.sisyphus_sync_logs WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY worker"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "ClickHouse"
+        },
+        "definition": "SELECT DISTINCT service FROM mirror_logs.service_logs WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY service",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Service",
+        "multi": true,
+        "name": "service",
+        "options": [],
+        "query": {
+          "editorType": "sql",
+          "rawSql": "SELECT DISTINCT service FROM mirror_logs.service_logs WHERE $__timeFilter(ts) AND $__conditionalAll(host IN (${host:singlequote}), $host) ORDER BY service"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": null,
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "hide": 0,
+        "includeAll": true,
+        "label": "Level",
+        "multi": true,
+        "name": "level",
+        "options": [
+          { "selected": true, "text": "All", "value": "$__all" },
+          { "selected": false, "text": "error", "value": "error" },
+          { "selected": false, "text": "warn", "value": "warn" },
+          { "selected": false, "text": "info", "value": "info" },
+          { "selected": false, "text": "debug", "value": "debug" }
+        ],
+        "query": "error,warn,info,debug",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "label": "Client IP / CIDR",
+        "name": "client_ip",
+        "options": [{ "selected": true, "text": "", "value": "" }],
+        "query": "",
+        "skipUrlSync": false,
+        "type": "textbox"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "label": "Search",
+        "name": "search",
+        "options": [{ "selected": true, "text": "", "value": "" }],
+        "query": "",
+        "skipUrlSync": false,
+        "type": "textbox"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Mirror Log Analytics (ClickHouse)",
+  "uid": "mirror-logs-analytics",
+  "version": 1,
+  "weekStart": ""
+}

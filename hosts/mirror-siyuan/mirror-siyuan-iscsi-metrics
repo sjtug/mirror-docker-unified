@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+set -u
+
+# Installed on mirror-siyuan and run by a local systemd timer. It inspects
+# kernel mount, dm-multipath, ext4 error, SCSI I/O error, and iSCSI session
+# state, performs a bounded write probe outside the served `data/` tree, and
+# writes Prometheus text into the node_exporter textfile directory.
+HOST_LABEL=${MIRROR_ISCSI_HOST_LABEL:-mirror-siyuan}
+OUT_DIR=${MIRROR_SIYUAN_TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}
+OUT_FILE="$OUT_DIR/mirror_siyuan_iscsi.prom"
+TARGET_IQN=${MIRROR_ISCSI_TARGET_IQN:-iqn.2025-05.cn.edu.sjtu.mirror:storage.data55t}
+PORTAL_ADDR=${MIRROR_ISCSI_PORTAL_ADDR:-10.32.36.148}
+PORTAL_PORT=${MIRROR_ISCSI_PORTAL_PORT:-3260}
+PORTAL="${PORTAL_ADDR}:${PORTAL_PORT}"
+MOUNTPOINT=${MIRROR_ISCSI_MOUNTPOINT:-/mnt/data55T}
+WRITE_PROBE_TIMEOUT=${MIRROR_ISCSI_WRITE_PROBE_TIMEOUT:-5}
+WRITE_PROBE_FILE="$MOUNTPOINT/.mirror_healthcheck"
+
+now=$(date +%s)
+collector_success=1
+mount_present=0
+fs_ext4=0
+mount_rw=0
+mount_writable=0
+data55t_mount_ok=0
+mount_source_matches=0
+block_readonly=-1
+session_present=0
+session_logged_in=0
+connection_present=0
+connection_up=0
+multipath_service_active=0
+multipath_active=0
+multipath_queue_if_no_path=0
+multipath_total_paths=0
+multipath_active_paths=0
+ext4_errors_count=0
+ext4_last_error_time=0
+scsi_ioerr_count=0
+source_dev="unknown"
+source_resolved=""
+srcbase=""
+dm_name="none"
+options=""
+fstype="unknown"
+
+# Discover expected iSCSI by-path device(s) for this target (LUN 0 for LIO, LUN 1 for legacy tgtd).
+by_path_list=()
+by_path_resolved_list=()
+if [ -n "${MIRROR_ISCSI_BY_PATH:-}" ]; then
+  BY_PATH="$MIRROR_ISCSI_BY_PATH"
+  if [ -e "$BY_PATH" ]; then
+    by_path_list+=("$BY_PATH")
+  fi
+else
+  for candidate in "/dev/disk/by-path/ip-${PORTAL}-iscsi-${TARGET_IQN}-lun-"*; do
+    [ -e "$candidate" ] || continue
+    case "$candidate" in
+      *-part*) continue ;;
+    esac
+    by_path_list+=("$candidate")
+  done
+  if [ "${#by_path_list[@]}" -gt 0 ]; then
+    BY_PATH="${by_path_list[0]}"
+  else
+    BY_PATH="/dev/disk/by-path/ip-${PORTAL}-iscsi-${TARGET_IQN}-lun-0"
+  fi
+fi
+
+for bp in "${by_path_list[@]}"; do
+  if resolved=$(readlink -f "$bp" 2>/dev/null); then
+    by_path_resolved_list+=("$resolved")
+  fi
+done
+
+matches_iscsi_block() {
+  local cand_dev="$1"
+  local cand_resolved
+  cand_resolved=$(readlink -f "$cand_dev" 2>/dev/null || echo "$cand_dev")
+  for target_dev in "${by_path_resolved_list[@]}"; do
+    if [ "$cand_resolved" = "$target_dev" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if line=$(findmnt -rn --mountpoint "$MOUNTPOINT" -o SOURCE,FSTYPE,OPTIONS 2>/dev/null); then
+  # shellcheck disable=SC2086
+  set -- $line
+  source_dev="${1:-unknown}"
+  fstype="${2:-unknown}"
+  options="${3:-}"
+  if [ -n "$source_dev" ] && [ "$source_dev" != "unknown" ] && [ "$source_dev" != "none" ]; then
+    mount_present=1
+    if source_resolved=$(readlink -f "$source_dev" 2>/dev/null); then
+      srcbase=$(basename "$source_resolved")
+    fi
+  fi
+  [ "$fstype" = "ext4" ] && fs_ext4=1
+  case ",$options," in
+    *",rw,"*) mount_rw=1 ;;
+  esac
+fi
+
+systemctl is-active --quiet multipathd.service 2>/dev/null && multipath_service_active=1
+
+scsi_devs=()
+if [ "$mount_present" = 1 ] && [ -n "$srcbase" ]; then
+  if [ -r "/sys/class/block/$srcbase/ro" ]; then
+    block_readonly=$(cat "/sys/class/block/$srcbase/ro" 2>/dev/null || echo -1)
+  fi
+
+  dm_uuid=""
+  if [ -r "/sys/class/block/$srcbase/dm/uuid" ]; then
+    dm_uuid=$(cat "/sys/class/block/$srcbase/dm/uuid" 2>/dev/null || true)
+  fi
+
+  case "$dm_uuid" in
+    mpath-*)
+      multipath_active=1
+      if [ -r "/sys/class/block/$srcbase/dm/name" ]; then
+        dm_name=$(cat "/sys/class/block/$srcbase/dm/name" 2>/dev/null || echo "$srcbase")
+      else
+        dm_name="$srcbase"
+      fi
+
+      if command -v dmsetup >/dev/null 2>&1; then
+        if timeout 3 dmsetup table "$dm_name" 2>/dev/null | grep -q 'queue_if_no_path'; then
+          multipath_queue_if_no_path=1
+        fi
+      fi
+
+      for slave_link in "/sys/class/block/$srcbase/slaves/"*; do
+        [ -e "$slave_link" ] || continue
+        slave=$(basename "$slave_link")
+        scsi_devs+=("$slave")
+        if matches_iscsi_block "/dev/$slave"; then
+          mount_source_matches=1
+        fi
+        if [ -r "/sys/class/block/$slave/ro" ] && [ "$(cat "/sys/class/block/$slave/ro" 2>/dev/null || echo 0)" = "1" ]; then
+          block_readonly=1
+        fi
+      done
+
+      mp_queried=0
+      if command -v multipathd >/dev/null 2>&1 && [ "$multipath_service_active" = 1 ]; then
+        if mp_out=$(timeout 3 multipathd show paths raw format "%m %d %t %o %T" 2>/dev/null); then
+          if [ -n "$mp_out" ]; then
+            mp_queried=1
+            while read -r m_map _ m_dm _ m_chk; do
+              [ "$m_map" = "$dm_name" ] || continue
+              multipath_total_paths=$((multipath_total_paths + 1))
+              if [ "$m_dm" = "active" ] && [ "$m_chk" = "ready" ]; then
+                multipath_active_paths=$((multipath_active_paths + 1))
+              fi
+            done <<<"$mp_out"
+          fi
+        fi
+      fi
+
+      if [ "$mp_queried" = 0 ]; then
+        for slave in "${scsi_devs[@]}"; do
+          multipath_total_paths=$((multipath_total_paths + 1))
+          if [ "$(cat "/sys/class/block/$slave/device/state" 2>/dev/null || true)" = "running" ]; then
+            multipath_active_paths=$((multipath_active_paths + 1))
+          fi
+        done
+      fi
+      ;;
+    *)
+      if matches_iscsi_block "$source_resolved"; then
+        mount_source_matches=1
+      fi
+      scsi_devs+=("$srcbase")
+      ;;
+  esac
+
+  if [ -r "/sys/fs/ext4/$srcbase/errors_count" ]; then
+    ext4_errors_count=$(cat "/sys/fs/ext4/$srcbase/errors_count" 2>/dev/null || echo 0)
+  fi
+  if [ -r "/sys/fs/ext4/$srcbase/last_error_time" ]; then
+    ext4_last_error_time=$(cat "/sys/fs/ext4/$srcbase/last_error_time" 2>/dev/null || echo 0)
+  fi
+else
+  # Not mounted: still check block_readonly / ioerr_cnt on discovered by-path device(s).
+  for resolved in "${by_path_resolved_list[@]}"; do
+    devbase=$(basename "$resolved")
+    scsi_devs+=("$devbase")
+    if [ -r "/sys/class/block/$devbase/ro" ]; then
+      block_readonly=$(cat "/sys/class/block/$devbase/ro" 2>/dev/null || echo -1)
+    fi
+  done
+fi
+
+for sd in "${scsi_devs[@]}"; do
+  if [ -r "/sys/block/$sd/device/ioerr_cnt" ]; then
+    hex_val=$(cat "/sys/block/$sd/device/ioerr_cnt" 2>/dev/null || echo 0)
+    if dec_val=$(printf '%d' "$hex_val" 2>/dev/null); then
+      scsi_ioerr_count=$((scsi_ioerr_count + dec_val))
+    fi
+  fi
+done
+
+for session in /sys/class/iscsi_session/session*; do
+  [ -r "$session/targetname" ] || continue
+  target=$(cat "$session/targetname" 2>/dev/null || true)
+  [ "$target" = "$TARGET_IQN" ] || continue
+  session_present=1
+  state=$(cat "$session/state" 2>/dev/null || true)
+  [ "$state" = "LOGGED_IN" ] && session_logged_in=1
+done
+
+for connection in /sys/class/iscsi_connection/connection*; do
+  [ -r "$connection/address" ] || continue
+  address=$(cat "$connection/address" 2>/dev/null || true)
+  port=$(cat "$connection/port" 2>/dev/null || true)
+  [ "$address" = "$PORTAL_ADDR" ] && [ "$port" = "$PORTAL_PORT" ] || continue
+  connection_present=1
+  state=$(cat "$connection/state" 2>/dev/null || true)
+  [ "$state" = "up" ] && connection_up=1
+done
+
+# Only run the write probe when the iSCSI transport and at least one multipath
+# path are up so we never enter uninterruptible D-state on queue_if_no_path.
+can_probe_write=0
+if [ "$mount_present" = 1 ] && [ "$mount_rw" = 1 ] \
+  && [ "$session_logged_in" = 1 ] && [ "$connection_up" = 1 ]; then
+  if [ "$multipath_active" = 0 ] || [ "$multipath_active_paths" -gt 0 ]; then
+    can_probe_write=1
+  fi
+fi
+
+if [ "$can_probe_write" = 1 ]; then
+  # shellcheck disable=SC2016
+  if timeout -k 2 "$WRITE_PROBE_TIMEOUT" bash -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$now" "$WRITE_PROBE_FILE" 2>/dev/null; then
+    mount_writable=1
+  else
+    mount_writable=0
+  fi
+fi
+
+if [ "$mount_present" = 1 ] && [ "$mount_rw" = 1 ] && [ "$mount_writable" = 1 ]; then
+  data55t_mount_ok=1
+fi
+
+install -d -m 0755 "$OUT_DIR"
+TMP_FILE=$(mktemp "$OUT_DIR/.mirror_siyuan_iscsi.prom.XXXXXX")
+cleanup() { rm -f "$TMP_FILE"; }
+trap cleanup EXIT
+
+{
+cat <<METRICS
+# HELP mirror_siyuan_iscsi_collector_success Whether the mirror-siyuan iSCSI collector completed successfully.
+# TYPE mirror_siyuan_iscsi_collector_success gauge
+mirror_siyuan_iscsi_collector_success{host="$HOST_LABEL"} $collector_success
+# HELP mirror_siyuan_iscsi_collector_timestamp_seconds Unix timestamp of the last successful mirror-siyuan iSCSI collector run.
+# TYPE mirror_siyuan_iscsi_collector_timestamp_seconds gauge
+mirror_siyuan_iscsi_collector_timestamp_seconds{host="$HOST_LABEL"} $now
+# HELP mirror_siyuan_iscsi_mount_present Whether the iSCSI ext4 filesystem is mounted at the expected mountpoint.
+# TYPE mirror_siyuan_iscsi_mount_present gauge
+mirror_siyuan_iscsi_mount_present{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",target_iqn="$TARGET_IQN"} $mount_present
+# HELP mirror_siyuan_iscsi_fs_type_ext4 Whether the mounted filesystem type is ext4.
+# TYPE mirror_siyuan_iscsi_fs_type_ext4 gauge
+mirror_siyuan_iscsi_fs_type_ext4{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",fstype="$fstype"} $fs_ext4
+# HELP mirror_siyuan_iscsi_mount_rw Whether the iSCSI ext4 filesystem is mounted read-write.
+# TYPE mirror_siyuan_iscsi_mount_rw gauge
+mirror_siyuan_iscsi_mount_rw{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $mount_rw
+# HELP mirror_siyuan_data55t_writable Whether a bounded atomic write probe on the mountpoint root succeeded.
+# TYPE mirror_siyuan_data55t_writable gauge
+mirror_siyuan_data55t_writable{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $mount_writable
+# HELP mirror_siyuan_data55t_mount_ok Whether the mountpoint is present, mounted read-write, and passes the bounded write probe.
+# TYPE mirror_siyuan_data55t_mount_ok gauge
+mirror_siyuan_data55t_mount_ok{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $data55t_mount_ok
+# HELP mirror_siyuan_iscsi_mount_source_matches Whether the mounted source (or its dm-multipath slave) resolves to the expected iSCSI by-path.
+# TYPE mirror_siyuan_iscsi_mount_source_matches gauge
+mirror_siyuan_iscsi_mount_source_matches{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",by_path="$BY_PATH"} $mount_source_matches
+# HELP mirror_siyuan_iscsi_block_readonly Kernel read-only flag for the iSCSI/multipath block device; 0 is writable, 1 is read-only, -1 is unknown.
+# TYPE mirror_siyuan_iscsi_block_readonly gauge
+mirror_siyuan_iscsi_block_readonly{host="$HOST_LABEL",by_path="$BY_PATH"} $block_readonly
+# HELP mirror_siyuan_multipath_service_active Whether multipathd.service is active on mirror-siyuan.
+# TYPE mirror_siyuan_multipath_service_active gauge
+mirror_siyuan_multipath_service_active{host="$HOST_LABEL"} $multipath_service_active
+# HELP mirror_siyuan_multipath_active Whether the mountpoint is backed by a dm-multipath device.
+# TYPE mirror_siyuan_multipath_active gauge
+mirror_siyuan_multipath_active{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",device="$dm_name"} $multipath_active
+# HELP mirror_siyuan_multipath_queue_if_no_path Whether the dm-multipath device table has queue_if_no_path enabled.
+# TYPE mirror_siyuan_multipath_queue_if_no_path gauge
+mirror_siyuan_multipath_queue_if_no_path{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",device="$dm_name"} $multipath_queue_if_no_path
+# HELP mirror_siyuan_multipath_total_paths Total SCSI paths attached to the dm-multipath device.
+# TYPE mirror_siyuan_multipath_total_paths gauge
+mirror_siyuan_multipath_total_paths{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",device="$dm_name"} $multipath_total_paths
+# HELP mirror_siyuan_multipath_active_paths Active ready SCSI paths attached to the dm-multipath device.
+# TYPE mirror_siyuan_multipath_active_paths gauge
+mirror_siyuan_multipath_active_paths{host="$HOST_LABEL",mountpoint="$MOUNTPOINT",device="$dm_name"} $multipath_active_paths
+# HELP mirror_siyuan_ext4_errors Kernel ext4 superblock error count for the mounted data55T block device.
+# TYPE mirror_siyuan_ext4_errors gauge
+mirror_siyuan_ext4_errors{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $ext4_errors_count
+# HELP mirror_siyuan_ext4_last_error_timestamp_seconds Unix timestamp of the last recorded ext4 error on the data55T block device.
+# TYPE mirror_siyuan_ext4_last_error_timestamp_seconds gauge
+mirror_siyuan_ext4_last_error_timestamp_seconds{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $ext4_last_error_time
+# HELP mirror_siyuan_scsi_io_errors Sum of kernel SCSI ioerr_cnt across underlying data55T SCSI path devices.
+# TYPE mirror_siyuan_scsi_io_errors gauge
+mirror_siyuan_scsi_io_errors{host="$HOST_LABEL",mountpoint="$MOUNTPOINT"} $scsi_ioerr_count
+# HELP mirror_siyuan_iscsi_session_present Whether a sysfs iSCSI session for the expected target exists.
+# TYPE mirror_siyuan_iscsi_session_present gauge
+mirror_siyuan_iscsi_session_present{host="$HOST_LABEL",target_iqn="$TARGET_IQN"} $session_present
+# HELP mirror_siyuan_iscsi_session_logged_in Whether the expected iSCSI session is LOGGED_IN.
+# TYPE mirror_siyuan_iscsi_session_logged_in gauge
+mirror_siyuan_iscsi_session_logged_in{host="$HOST_LABEL",target_iqn="$TARGET_IQN"} $session_logged_in
+# HELP mirror_siyuan_iscsi_connection_present Whether the expected iSCSI portal connection exists.
+# TYPE mirror_siyuan_iscsi_connection_present gauge
+mirror_siyuan_iscsi_connection_present{host="$HOST_LABEL",portal="$PORTAL"} $connection_present
+# HELP mirror_siyuan_iscsi_connection_up Whether the expected iSCSI portal connection state is up.
+# TYPE mirror_siyuan_iscsi_connection_up gauge
+mirror_siyuan_iscsi_connection_up{host="$HOST_LABEL",portal="$PORTAL"} $connection_up
+METRICS
+} >"$TMP_FILE"
+chmod 0644 "$TMP_FILE"
+mv "$TMP_FILE" "$OUT_FILE"
+trap - EXIT

@@ -1,4 +1,0 @@
-[submodule "caddy/waf/blacklist"]
-	path = caddy/waf/blacklist
-	url = https://github.com/sjtug/blacklist.git
-	branch = main

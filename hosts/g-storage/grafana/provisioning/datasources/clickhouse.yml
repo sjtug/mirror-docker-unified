@@ -1,0 +1,41 @@
+apiVersion: 1
+
+deleteDatasources:
+  - name: Loki
+    orgId: 1
+
+datasources:
+  - name: ClickHouse
+    uid: ClickHouse
+    type: grafana-clickhouse-datasource
+    access: proxy
+    isDefault: false
+    editable: true
+    jsonData:
+      host: clickhouse
+      port: 8123
+      protocol: http
+      secure: false
+      username: grafana
+      defaultDatabase: mirror_logs
+      defaultTable: sisyphus_all_logs
+      dialTimeout: "10"
+      queryTimeout: "60"
+      logs:
+        defaultDatabase: mirror_logs
+        defaultTable: sisyphus_all_logs
+        timeColumn: ts
+        levelColumn: level
+        messageColumn: message
+        contextColumns:
+          - host
+          - service
+          - worker
+          - invocation_id
+        additionalColumns:
+          - host
+          - service
+          - worker
+          - invocation_id
+        selectContextColumns: true
+        otelEnabled: false

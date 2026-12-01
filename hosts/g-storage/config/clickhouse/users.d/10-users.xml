@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<clickhouse>
+    <profiles>
+        <default>
+            <max_memory_usage>3221225472</max_memory_usage>
+            <max_bytes_before_external_group_by>1610612736</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>1610612736</max_bytes_before_external_sort>
+            <load_balancing>random</load_balancing>
+        </default>
+
+        <!-- Read-only profile for Grafana (readonly=2 permits SELECT + SET query settings). -->
+        <grafana>
+            <readonly>2</readonly>
+            <max_execution_time>60</max_execution_time>
+            <max_memory_usage>3221225472</max_memory_usage>
+            <max_bytes_before_external_group_by>1610612736</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>1610612736</max_bytes_before_external_sort>
+            <max_rows_to_read>0</max_rows_to_read>
+        </grafana>
+    </profiles>
+
+    <users>
+        <default>
+            <networks replace="1">
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+                <ip>10.89.20.0/24</ip>
+            </networks>
+            <profile>default</profile>
+        </default>
+
+        <grafana>
+            <password></password>
+            <networks>
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+                <ip>10.89.20.0/24</ip>
+            </networks>
+            <profile>grafana</profile>
+            <quota>default</quota>
+        </grafana>
+    </users>
+</clickhouse>

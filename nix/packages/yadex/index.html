@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Index of /{{#if (ne cwd ".")}}{{cwd}}/{{/if}} - SJTUG Mirror</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #ffffff;
+        --fg: #1e293b;
+        --muted: #64748b;
+        --border: #e2e8f0;
+        --header-bg: #f8fafc;
+        --hover-bg: #f1f5f9;
+        --link: #b91c1c;
+        --link-hover: #991b1b;
+        --warn-bg: #fffbeb;
+        --warn-border: #fcd34d;
+        --warn-fg: #92400e;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --fg: #e2e8f0;
+          --muted: #94a3b8;
+          --border: #1e293b;
+          --header-bg: #1e293b;
+          --hover-bg: #1e293b;
+          --link: #f87171;
+          --link-hover: #fca5a5;
+          --warn-bg: #451a03;
+          --warn-border: #92400e;
+          --warn-fg: #fde68a;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC",
+          sans-serif;
+        max-width: 1100px;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 2.5rem;
+        background: var(--bg);
+        color: var(--fg);
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.75rem;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 0.75rem;
+        margin-bottom: 1rem;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        font-weight: 600;
+        word-break: break-all;
+      }
+
+      .nav-home {
+        font-size: 0.875rem;
+      }
+
+      .warning {
+        background: var(--warn-bg);
+        border: 1px solid var(--warn-border);
+        color: var(--warn-fg);
+        padding: 0.65rem 0.9rem;
+        border-radius: 6px;
+        margin-bottom: 1rem;
+        font-size: 0.9rem;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.9rem;
+      }
+
+      th {
+        background: var(--header-bg);
+        padding: 0.6rem 0.75rem;
+        text-align: left;
+        font-weight: 600;
+        border-bottom: 2px solid var(--border);
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+      }
+
+      th::after {
+        content: " ↕";
+        opacity: 0.35;
+        font-size: 0.8em;
+      }
+
+      th.sorted-asc::after {
+        content: " ↑";
+        opacity: 1;
+      }
+
+      th.sorted-desc::after {
+        content: " ↓";
+        opacity: 1;
+      }
+
+      td {
+        padding: 0.45rem 0.75rem;
+        border-bottom: 1px solid var(--border);
+      }
+
+      tr:hover td {
+        background: var(--hover-bg);
+      }
+
+      a {
+        color: var(--link);
+        text-decoration: none;
+      }
+
+      a:hover {
+        color: var(--link-hover);
+        text-decoration: underline;
+      }
+
+      td.col-name {
+        word-break: break-all;
+      }
+
+      td.col-date,
+      td.col-size,
+      th.col-date,
+      th.col-size {
+        white-space: nowrap;
+      }
+
+      td.col-date,
+      td.col-size {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      td.col-size,
+      th.col-size {
+        text-align: right;
+      }
+
+      .footer {
+        margin-top: 1.5rem;
+        font-size: 0.82rem;
+        color: var(--muted);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Index of /{{#if (ne cwd ".")}}{{cwd}}/{{/if}}</h1>
+      <a class="nav-home" href="/">SJTUG Software Mirror</a>
+    </header>
+
+    {{#if maybe_truncated}}
+    <div class="warning">
+      Directory contains many entries; only a bounded subset is shown in this
+      web listing. Direct file URLs and package manager / rsync access are
+      unaffected.
+    </div>
+    {{/if}}
+
+    <table id="file-table">
+      <thead>
+        <tr>
+          <th data-type="text">Name</th>
+          <th class="col-date" data-type="date">Modified (UTC)</th>
+          <th class="col-size" data-type="size">Size</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{#if (ne cwd ".")}}
+        <tr id="parent-dir">
+          <td class="col-name"><a href="..">../</a></td>
+          <td class="col-date">-</td>
+          <td class="col-size">-</td>
+        </tr>
+        {{/if}} {{#each entry}}
+        <tr>
+          <td class="col-name">
+            <a href="{{this.href}}">{{this.name}}{{#if this.is_dir}}/{{/if}}</a>
+          </td>
+          <td class="col-date">{{from_mtimestamp this.datetime}}</td>
+          <td class="col-size" data-bytes="{{this.size}}">
+            {{#if this.is_dir}}-{{else}}{{humanize_size this.size}}{{/if}}
+          </td>
+        </tr>
+        {{/each}}
+      </tbody>
+    </table>
+
+    <div class="footer">
+      <span>SJTUG Software Mirror Service</span>
+      <span
+        >Powered by
+        <a href="https://github.com/ustclug/yadex" rel="noreferrer"
+          >yadex</a
+        ></span
+      >
+    </div>
+
+    <script>
+      document.addEventListener("DOMContentLoaded", function () {
+        var table = document.getElementById("file-table");
+        var headers = table.querySelectorAll("th");
+        var tbody = table.querySelector("tbody");
+
+        headers.forEach(function (header, index) {
+          header.addEventListener("click", function () {
+            var type = header.dataset.type;
+            var rows = Array.from(
+              tbody.querySelectorAll("tr:not(#parent-dir)"),
+            );
+            var isAsc = !header.classList.contains("sorted-asc");
+
+            headers.forEach(function (h) {
+              h.classList.remove("sorted-asc", "sorted-desc");
+            });
+
+            rows.sort(function (a, b) {
+              var cellA = a.children[index];
+              var cellB = b.children[index];
+              var textA = cellA.textContent.trim();
+              var textB = cellB.textContent.trim();
+              var isDirA = a.children[0].textContent.trim().endsWith("/");
+              var isDirB = b.children[0].textContent.trim().endsWith("/");
+              if (isDirA !== isDirB) return isDirA ? -1 : 1;
+
+              var valA = textA;
+              var valB = textB;
+              if (type === "size") {
+                valA = parseFloat(cellA.dataset.bytes) || 0;
+                valB = parseFloat(cellB.dataset.bytes) || 0;
+              } else if (type === "date") {
+                valA = Date.parse(textA.replace(" ", "T") + "Z") || 0;
+                valB = Date.parse(textB.replace(" ", "T") + "Z") || 0;
+              } else {
+                valA = textA.toLowerCase();
+                valB = textB.toLowerCase();
+              }
+
+              if (valA < valB) return isAsc ? -1 : 1;
+              if (valA > valB) return isAsc ? 1 : -1;
+              return 0;
+            });
+
+            header.classList.add(isAsc ? "sorted-asc" : "sorted-desc");
+            var parentRow = tbody.querySelector("#parent-dir");
+            tbody.textContent = "";
+            if (parentRow) tbody.appendChild(parentRow);
+            rows.forEach(function (row) {
+              tbody.appendChild(row);
+            });
+          });
+        });
+      });
+    </script>
+  </body>
+</html>

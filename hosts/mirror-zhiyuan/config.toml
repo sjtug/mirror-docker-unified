@@ -1,0 +1,440 @@
+log_level = "info"
+
+[scheduler]
+poll_interval = "10s"
+concurrent_limit = 5
+checkpoint = "/data/checkpoint.json"
+
+# Prometheus metrics are exposed at http://<listen>/metrics
+[metrics]
+listen = ":8081"
+
+# Read-only status summary HTTP API (overridden by host systemd unit CLI flags)
+[api.public]
+listen = ":7001"
+
+[defaults.sync]
+retry = 5
+retry_interval = "1min"
+
+[presets.sync.rsync_fetcher]
+type = "shell_script"
+script = "/worker-script/rsync-fetcher.sh"
+
+[presets.sync.rsync_fetcher.env]
+s3_api = "https://s3.jcloud.sjtu.edu.cn"
+s3_region = "jCloud S3"
+s3_bucket = "899a892efef34b1b944a19981040f55b-oss01"
+pg = "postgres://rsync-sjtug@postgres/rsync-sjtug"
+tmp_path = "/srv/mirror/rsync_fetcher_tmp"
+keep = 1
+partial = 2
+
+[presets.serve.rsync_gateway]
+mode = "rsync_gateway"
+s3_bucket = "899a892efef34b1b944a19981040f55b-oss01"
+
+# --- rsync-fetcher.sh | serve.mode: rsync_gateway (S3 mirror, served by rsync-gateway) ---
+
+[repos.kali-images.sync]
+presets = ["rsync_fetcher"]
+source = "rsync://archive-4.kali.org/kali-images/"
+interval = "3h"
+path = "/srv/mirror/kali-images"
+
+[repos.kali-images.serve]
+presets = ["rsync_gateway"]
+
+[repos.msys2.sync]
+presets = ["rsync_fetcher"]
+source = "rsync://repo.msys2.org/builds"
+interval = "3h 20min 1s"
+
+[repos.msys2.serve]
+presets = ["rsync_gateway"]
+
+[repos.parrot.sync]
+presets = ["rsync_fetcher"]
+source = "rsync://archive.parrotsec.org/parrot"
+interval = "3h"
+
+[repos.parrot.serve]
+presets = ["rsync_gateway"]
+
+[repos.raspberrypi.sync]
+presets = ["rsync_fetcher"]
+source = "rsync://apt-repo.raspberrypi.org/archive"
+interval = "3h 1s"
+
+[repos.raspberrypi.serve]
+presets = ["rsync_gateway"]
+
+[repos.raspbian.sync]
+presets = ["rsync_fetcher"]
+source = "rsync://mirrors6.tuna.tsinghua.edu.cn/raspbian/"
+interval = "3h 1s"
+
+[repos.raspbian.serve]
+presets = ["rsync_gateway"]
+no_redir_http = true
+
+# --- rsync.sh | serve.mode: default (plain rsync to local storage) ---
+
+[repos.almalinux.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.repo.almalinux.org/almalinux/"
+interval = "3h 1min 43s"
+path = "/srv/mirror/almalinux"
+
+[repos.cpan.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "cpan-rsync.perl.org::CPAN"
+interval = "1h"
+path = "/srv/mirror/cpan"
+
+[repos.ctan.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.dante.ctan.org/CTAN"
+interval = "1h 20min"
+path = "/srv/mirror/ctan"
+
+[repos.ctan.serve]
+no_redir_http = true
+
+[repos.ctex.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors6.tuna.tsinghua.edu.cn/ctex/"
+interval = "1h"
+path = "/srv/mirror/ctex"
+
+[repos.cygwin.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "cygwin.com::cygwin-ftp"
+interval = "1h"
+path = "/srv/mirror/cygwin"
+
+[repos.emacs-elpa.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors6.tuna.tsinghua.edu.cn/elpa/"
+interval = "1h 23min 20s"
+path = "/srv/mirror/emacs-elpa"
+
+[repos.gentoo.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.gentoo.org/gentoo-portage/"
+interval = "1h"
+path = "/srv/mirror/gentoo"
+
+[repos.gnu.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://mirrors6.tuna.tsinghua.edu.cn/gnu/"
+interval = "12h"
+path = "/srv/mirror/gnu"
+
+[repos.kali.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://archive-4.kali.org/kali/"
+interval = "3h"
+path = "/srv/mirror/kali"
+
+[repos.linuxliteos.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://repo.linuxliteos.com/repo"
+interval = "2h"
+path = "/srv/mirror/linuxliteos"
+
+[repos.linuxliteos.sync.env]
+rsync_extra_flags = '--exclude "/isos/**/*.iso.torrent"'
+
+[repos.putty.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://rsync.chiark.greenend.org.uk/ftp/users/sgtatham/putty-website-mirror/"
+interval = "1h"
+path = "/srv/mirror/putty"
+
+[repos.vim.sync]
+type = "shell_script"
+script = "/worker-script/rsync.sh"
+source = "rsync://ftp.ca.vim.org/vim"
+interval = "1h"
+path = "/srv/mirror/vim"
+
+# --- git.sh / opam.sh | serve.mode: git (bare git repositories) ---
+
+[repos."git/brew.git".sync]
+type = "shell_script"
+script = "/worker-script/zhiyuan/worker-script/git.sh"
+interval = "1h 5min 27s"
+path = "/srv/mirror/git/brew.git"
+
+[repos."git/brew.git".sync.env]
+origin = "https://github.com/Homebrew/brew.git"
+target = "https://git.sjtu.edu.cn/sjtug/brew.git"
+
+[repos."git/brew.git".serve]
+mode = "git"
+
+[repos."git/opam-repository.git".sync]
+type = "shell_script"
+script = "/worker-script/zhiyuan/worker-script/opam.sh"
+interval = "1h 17min 3s"
+path = "/srv/mirror/git/opam-repository.git"
+
+[repos."git/opam-repository.git".sync.env]
+origin = "https://github.com/ocaml/opam-repository.git"
+target = "https://git.sjtu.edu.cn/sjtug/opam-repository.git"
+
+[repos."git/opam-repository.git".serve]
+mode = "git"
+
+[repos."git/qemu.git".sync]
+type = "shell_script"
+script = "/worker-script/zhiyuan/worker-script/git.sh"
+interval = "1h 11min 40s"
+path = "/srv/mirror/git/qemu.git"
+
+[repos."git/qemu.git".sync.env]
+origin = "https://git.qemu.org/git/qemu.git"
+target = "https://git.sjtu.edu.cn/sjtug/qemu.git"
+
+[repos."git/qemu.git".serve]
+mode = "git"
+
+# --- other shell scripts | serve.mode: default (apt.sh, debian.sh, ...) ---
+
+[repos.cran.sync]
+type = "shell_script"
+script = "/worker-script/rsync-ssh.sh"
+source = "cran-rsync@cran.r-project.org:"
+interval = "12h"
+path = "/srv/mirror/cran"
+
+[repos.cran.sync.env]
+ignore_vanish = true
+
+[repos.fedora-ostree.sync]
+type = "shell_script"
+script = "/worker-script/ostree.sh"
+source = "https://d2uk5hbyrobdzx.cloudfront.net"
+interval = "6h"
+path = "/srv/mirror/fedora-ostree"
+
+[repos.fedora-ostree.sync.env]
+ostree_depth = 10
+ostree_keep_releases = 3
+ostree_arches = "x86_64 aarch64"
+ostree_include_rawhide = true
+ostree_include_coreos = true
+ostree_concurrency = 8
+
+[repos.julia-releases.sync]
+type = "shell_script"
+script = "/worker-script/zhiyuan/worker-script/julia-releases.sh"
+source = "s3://julialang2/"
+interval = "2h 33min 20s"
+path = "/srv/mirror/julia-releases"
+
+[repos.mx-isos.sync]
+type = "shell_script"
+script = "/worker-script/rsync_password.sh"
+source = "downstreamtestuser@rsync-mxlinux.org::MX-Linux/"
+interval = "12h 1min 41s"
+path = "/srv/mirror/mx-isos"
+
+[repos.mx-isos.sync.env]
+# Password is made public at https://mxlinux.org/wiki/rsyncserver/mirroring-mx-antix-linux/
+# So we do not hide it behind secrets
+password = "dstuPwd"
+
+# --- external | serve.mode: redir (redirect to an upstream) ---
+
+[repos."download.flutter.io"]
+disabled = true
+
+[repos."download.flutter.io".sync]
+type = "external"
+
+[repos."download.flutter.io".serve]
+mode = "redir"
+target = "https://storage.flutter-io.cn/download.flutter.io"
+
+[repos.google-fonts]
+disabled = true
+
+[repos.google-fonts.sync]
+type = "external"
+
+[repos.google-fonts.serve]
+mode = "redir"
+subdomain = "google-fonts.mirrors.sjtug.sjtu.edu.cn"
+target = "https://fonts.googleapis.com"
+
+[repos.immortalwrt.sync]
+type = "external"
+
+[repos.immortalwrt.serve]
+mode = "redir"
+target = "https://mirrors.zju.edu.cn/immortalwrt/"
+
+[repos.julia]
+disabled = true
+
+[repos.julia.sync]
+type = "external"
+
+[repos.julia.serve]
+mode = "redir"
+target = "https://mirrors.pku.edu.cn/julia/"
+
+[repos.mongodb.sync]
+type = "external"
+
+[repos.mongodb.serve]
+mode = "redir"
+target = "{scheme}://mirror.nju.edu.cn/mongodb/"
+
+# --- misc | ignored / disabled (mirrorz, test, retired externals) ---
+
+[repos.".mirrorz"]
+# hidden = true
+
+[repos.".mirrorz".sync]
+type = "shell_script"
+script = "/worker-script/mirrorz.sh"
+interval = "5min"
+retry = 2
+retry_interval = "15s"
+
+[repos.".mirrorz".serve]
+mode = "ignore"
+unified = "disable"
+# no_redir_http = true
+
+[repos.CPAN]
+disabled = true
+
+[repos.CPAN.sync]
+type = "external"
+
+[repos.CPAN.serve]
+path = "/srv/mirror/CPAN"
+
+[repos.CRAN]
+disabled = true
+
+[repos.CRAN.sync]
+type = "external"
+
+[repos.CRAN.serve]
+path = "/srv/mirror/CRAN"
+
+[repos.CTAN]
+disabled = true
+
+[repos.CTAN.sync]
+type = "external"
+
+[repos.CTAN.serve]
+path = "/srv/mirror/CTAN"
+
+# --- retired / commented-out entries ---
+
+# [repos.immortalwrt.sync]
+# type = "shell_script"
+# script = "/worker-script/rsync_password.sh"
+# source = "rsync://firmwarepublic@rsync-mirror.infra.immortalwrt.org/firmware-public"
+# interval = "11h 13min 21s"
+# path = "/srv/mirror/immortalwrt"
+#
+# [repos.immortalwrt.sync.env]
+# # Password is made public at #319
+# # So we do not hide it behind secrets
+# password = "immortalwrt-org"
+# rsync_extra_flags = '--exclude "/snapshots/" --exclude "/releases/*18.06*"'
+
+# [repos."git/homebrew-core.git".sync]
+# type = "shell_script"
+# script = "/worker-script/zhiyuan/worker-script/git.sh"
+# interval = "1h 3min 21s"
+# path = "/srv/mirror/git/homebrew-core.git"
+#
+# [repos."git/homebrew-core.git".sync.env]
+# origin = "https://github.com/Homebrew/homebrew-core.git"
+# target = "https://git.sjtu.edu.cn/sjtug/homebrew-core.git"
+#
+# [repos."git/homebrew-core.git".serve]
+# mode = "git"
+
+# [repos."git/homebrew-cask.git".sync]
+# type = "shell_script"
+# script = "/worker-script/zhiyuan/worker-script/git.sh"
+# interval = "1h 3min 21s"
+# path = "/srv/mirror/git/homebrew-cask.git"
+#
+# [repos."git/homebrew-cask.git".sync.env]
+# origin = "https://github.com/Homebrew/homebrew-cask.git"
+# target = "https://git.sjtu.edu.cn/sjtug/homebrew-cask.git"
+#
+# [repos."git/homebrew-cask.git".serve]
+# mode = "git"
+
+# (retired crates.io-index / packagist / julia workers removed —
+#  their scripts no longer exist in sisyphus/worker-script)
+
+# [repos."download.flutter.io".sync]
+# type = "shell_script"
+# script = "/worker-script/rsync.sh"
+# source = "rsync://mirrors.tuna.tsinghua.edu.cn/flutter/download.flutter.io/"
+# interval = "2h"
+# path = "/srv/mirror/download.flutter.io"
+
+# [repos."k8s.gcr.io"]
+# disabled = true
+#
+# [repos."k8s.gcr.io".sync]
+# type = "external"
+#
+# [repos."k8s.gcr.io".serve]
+# mode = "redir"
+# subdomain = "k8s-gcr-io.mirrors.sjtug.sjtu.edu.cn"
+# target = "https://mirrors.sjtug.sjtu.edu.cn/registry.k8s.io"
+
+# [repos."registry.k8s.io".sync]
+# type = "external"
+#
+# [repos."registry.k8s.io".serve]
+# mode = "proxy"
+# subdomain = "registry-k8s-io.mirrors.sjtug.sjtu.edu.cn"
+# proxy_to = "k8s-registry:80"
+# unified = "disable"
+
+# [repos.docker-registry.sync]
+# type = "external"
+#
+# [repos.docker-registry.serve]
+# mode = "proxy"
+# subdomain = "docker.mirrors.sjtug.sjtu.edu.cn"
+# proxy_to = "docker-registry:80"
+# unified = "disable"
+
+# [repos.anaconda]
+# disabled = true
+#
+# [repos.anaconda.sync]
+# type = "external"
+#
+# [repos.anaconda.serve]
+# mode = "mirror_intel"
+# subdomain = "anaconda.mirrors.sjtug.sjtu.edu.cn"
+# unified = "disable"

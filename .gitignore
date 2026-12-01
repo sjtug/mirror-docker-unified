@@ -1,17 +1,46 @@
+# Runtime / local data & compose overlays
 /data/
+/caddy/waf/blacklist/
 docker-compose.override.yml
-.vscode
-.DS_Store
 .env
+
+# Secrets (track only SOPS-encrypted files and .gitkeep)
+/_secrets/
 /secrets/*
-!/secrets/*.sops.env
-!/secrets/*.sops.json
-!/secrets/*.sops.yaml
-!/secrets/*.sops.yml
-__pycache__/
-.pytest_cache/
-.ruff_cache/
-venv/
-*/.venv
+!/secrets/.gitkeep
+!/secrets/*.sops
+!/secrets/*.sops.*
+!/secrets/shared/
+/secrets/shared/*
+!/secrets/shared/*.sops
+!/secrets/shared/*.sops.*
+!/secrets/mirrors/
+/secrets/mirrors/*
+!/secrets/mirrors/*.sops
+!/secrets/mirrors/*.sops.*
+!/secrets/well-known/
+/secrets/well-known/*
+!/secrets/well-known/.gitkeep
+/hosts/*/secrets/*
+!/hosts/*/secrets/*.sops
+!/hosts/*/secrets/*.sops.*
+
+# Nix / direnv / pre-commit
+/result
+/result-*
 .direnv/
 .pre-commit-config.flake.yaml
+
+# Python / uv / pytest / ruff
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv
+venv/
+/dist/
+*.egg-info/
+
+# Editor / OS
+.vscode/
+.DS_Store
