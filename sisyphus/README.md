@@ -118,6 +118,16 @@ template "ftp-rsync" extends="rsync" {
    - Reuse `lib/common.bash` (`load_dotenv_file`, `apply_*_proxy`), `lib/rsync.bash`, `lib/git.bash`, or `python/mirror_workers/`.
    - Reference it in a template or repo as `script="/opt/mirror-workers/bin/<worker>"`.
 
+## Editor Support (`sisyphus-lsp`)
+
+`nix develop` provides both `sisyphus` and `sisyphus-lsp` on `PATH` (once `sisyphus-src` points at `v0.1.0+`). `sisyphus-lsp` automatically discovers `sisyphus/templates.kdl` when editing any `hosts/mirror-*/config.kdl` and supplies:
+
+- **Inlay hints**: defaulted template params (`interval="1d" retain=5`, `prefix="..."`), inherited timeouts, resolved serve targets/paths (`→ {scheme}://ftp.sjtu.edu.cn/...`, `/srv/mirror/...`), and template `extends` inheritance.
+- **Hover & go-to-definition**: inspect resolved repo configs or template chains; jump from `(template)` → `sisyphus/templates.kdl`, `extends`, `mirrorz link-to`, and `/opt/mirror-workers/...` scripts.
+- **Live diagnostics, completions & outline symbols**: updates open host catalogs live as `templates.kdl` is edited.
+
+Configure your editor to attach `sisyphus-lsp` to `*.kdl` files (e.g. Neovim `vim.lsp.config("sisyphus_lsp", { cmd = { "sisyphus-lsp" }, filetypes = { "kdl" }, root_markers = { "sisyphus/templates.kdl", ".git" } })` or Helix `[language-server.sisyphus-lsp] command = "sisyphus-lsp"`).
+
 ## Validation Commands
 
 ```sh

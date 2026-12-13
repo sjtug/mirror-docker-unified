@@ -18,6 +18,7 @@ let
     name: type:
     type == "directory"
     && name != "sisyphus"
+    && name != "sisyphus-lsp"
     && name != "sisyphus-schema-python"
     && builtins.pathExists (./. + "/${name}/package.nix")
   ) (builtins.readDir ./.);
@@ -43,6 +44,11 @@ let
     // pythonPkgOverrides
   );
 
+  sisyphusLsp = callPackage ./sisyphus-lsp/package.nix {
+    inherit (localPackages) sisyphus;
+    inherit sisyphusSrc;
+  };
+
   inTreePackages = lib.mergeAttrsList (
     map (
       file:
@@ -61,5 +67,8 @@ in
 localPackages
 // lib.optionalAttrs (sisyphusSchemaPython != null) {
   sisyphus-schema-python = sisyphusSchemaPython;
+}
+// lib.optionalAttrs (sisyphusLsp != null) {
+  sisyphus-lsp = sisyphusLsp;
 }
 // inTreePackages

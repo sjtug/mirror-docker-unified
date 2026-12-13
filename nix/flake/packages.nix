@@ -136,6 +136,9 @@
       // lib.optionalAttrs (sisyphusSchemaPython != null) {
         sisyphus-schema-python = sisyphusSchemaPython;
       }
+      // lib.optionalAttrs ((mirrorPkgs.sisyphus-lsp or null) != null) {
+        sisyphus-lsp = mirrorPkgs.sisyphus-lsp;
+      }
       // frontendImages;
     in
     {

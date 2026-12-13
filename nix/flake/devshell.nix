@@ -30,6 +30,7 @@
         nativeBuildInputs = [
           pkgs.uv
           sisyphusTooling.virtualenv-dev
+          sisyphusTooling.mirrorPkgs.sisyphus
 
           go
 
@@ -43,6 +44,9 @@
           pkgs.sops
           inputs'.deploy-rs.packages.default
         ]
+        ++ lib.optional (
+          (sisyphusTooling.mirrorPkgs.sisyphus-lsp or null) != null
+        ) sisyphusTooling.mirrorPkgs.sisyphus-lsp
         ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           inputs'.system-manager.packages.default
         ];
