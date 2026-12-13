@@ -1,0 +1,225 @@
+# Generic mirror-fleet Prometheus alert rules (no host-specific device paths or
+# hard-coded hostnames; covers any mirror or monitoring host automatically).
+groups:
+  - name: mirror-targets
+    rules:
+      - alert: MirrorMonitoringTargetDown
+        expr: up{job=~"prometheus|alertmanager|blackbox_exporter|clickhouse|node_exporter_.*|cadvisor_mirrors|caddy_mirrors|sisyphus_mirrors|mirror_intel_mirrors|vector_mirrors|rsync_gateway_mirrors"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Monitoring target is down: {{ $labels.job }} {{ $labels.instance }}"
+          description: "Prometheus cannot scrape {{ $labels.job }} on {{ $labels.instance }} for more than 5 minutes. Host label: {{ $labels.host }}."
+
+      - alert: MirrorNodeTextfileScrapeError
+        expr: node_textfile_scrape_error{job=~"node_exporter_.*"} == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "node-exporter rejected a textfile on {{ $labels.host }}"
+          description: "At least one textfile collector output is malformed. Validate every .prom file with promtool check metrics."
+
+      - alert: MirrorBlackboxEndpointDown
+        expr: probe_success{job=~"blackbox_public_http|blackbox_public_http_ipv6|blackbox_monitor_auth"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Endpoint probe failed: {{ $labels.instance }}"
+          description: "Blackbox probe {{ $labels.job }} for {{ $labels.instance }} has failed for more than 5 minutes. Host={{ $labels.host }} service={{ $labels.service }}."
+
+      - alert: MirrorBlackboxEndpointSlow
+        expr: probe_duration_seconds{job=~"blackbox_public_http|blackbox_public_http_ipv6|blackbox_monitor_auth"} > 5
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Endpoint probe is slow: {{ $labels.instance }}"
+          description: "Blackbox probe {{ $labels.job }} for {{ $labels.instance }} has taken more than 5 seconds for one hour."
+
+      - alert: MirrorVectorRepoMetricsStalled
+        expr: |
+          (
+            sum by (site, instance) (rate(caddy_http_requests_total{job="caddy_mirrors"}[5m])) > 1
+          )
+          and on (site, instance) (up{job="vector_mirrors"} == 1)
+          unless on (site, instance)
+          (
+            sum by (site, instance) (rate(mirror_repo_requests_total{job="vector_mirrors"}[5m])) > 0
+          )
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge Vector stopped producing repository metrics on mirror-{{ $labels.site }}"
+          description: "Caddy on mirror-{{ $labels.site }} ({{ $labels.instance }}) is serving traffic (> 1 req/s) while vector_mirrors has no increasing mirror_repo_requests_total series for 10 minutes. Check vector.service logs and disk buffer state."
+
+  - name: mirror-capacity-io
+    rules:
+      - alert: MirrorFilesystemUsageCritical
+        expr: |
+          100 * (1 - (
+            node_filesystem_avail_bytes{job=~"node_exporter_.*",fstype!~"tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup2?",mountpoint!~"/run($|/).*|/var/lib/(docker|containers)($|/).*"}
+            /
+            node_filesystem_size_bytes{job=~"node_exporter_.*",fstype!~"tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup2?",mountpoint!~"/run($|/).*|/var/lib/(docker|containers)($|/).*"}
+          )) > 95
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Filesystem usage critical on {{ $labels.host }} {{ $labels.mountpoint }}"
+          description: "{{ $labels.host }} filesystem {{ $labels.mountpoint }} is above 95% used for 10 minutes."
+
+      - alert: MirrorFilesystemReadonly
+        expr: node_filesystem_readonly{job=~"node_exporter_.*",fstype!~"tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup2?|iso9660",mountpoint!~"/run($|/).*|/var/lib/(docker|containers)($|/).*|/nix/store"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.host }} {{ $labels.mountpoint }} is read-only"
+          description: "Filesystem {{ $labels.mountpoint }} on {{ $labels.host }} has switched to read-only mode. Check dmesg and disk/filesystem state immediately."
+
+  - name: mirror-intel-cache
+    rules:
+      - alert: MirrorIntelCacheSizeScanFailed
+        expr: mirror_intel_cache_size_scan_success{job="mirror_intel_mirrors"} != 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-intel cache size scan failed on {{ $labels.host }}"
+          description: "mirror-intel has not completed a successful buffer_path size scan. Check the mirror-intel logs and cache mount."
+
+      - alert: MirrorIntelCacheSizeScanStale
+        expr: |
+          (time() - mirror_intel_cache_size_scan_timestamp_seconds{job="mirror_intel_mirrors"} > 7200)
+          and mirror_intel_cache_size_scan_timestamp_seconds{job="mirror_intel_mirrors"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-intel cache size scan is stale on {{ $labels.host }}"
+          description: "The last successful buffer_path size scan is older than two hours."
+
+  - name: mirror-repo-sizes
+    rules:
+      - alert: MirrorRepoSizeCollectorFailed
+        expr: mirror_repo_size_collector_success{job="node_exporter_mirrors"} != 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "repository size collector failed on {{ $labels.host }}"
+          description: "The local per-repository size collector has not completed successfully. Check mirror-repo-size-textfile.service."
+
+      - alert: MirrorRepoSizeScanStale
+        expr: time() - mirror_repo_size_scan_timestamp_seconds{job="node_exporter_mirrors"} > 129600
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "repository size scan is stale on {{ $labels.host }}"
+          description: "The latest successful per-repository size scan is older than 36 hours."
+
+      - alert: MirrorRepoSizesUnavailable
+        expr: mirror_repo_size_repositories{job="node_exporter_mirrors"} < 1
+        for: 12h
+        labels:
+          severity: warning
+        annotations:
+          summary: "repository sizes are unavailable on {{ $labels.host }}"
+          description: "No per-repository size series are available from the local textfile collector."
+
+  - name: mirror-sisyphus-sync
+    rules:
+      - alert: MirrorSisyphusManagerPaused
+        expr: sisyphus_manager_running{job="sisyphus_mirrors"} == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sisyphus scheduler is paused on {{ $labels.host }}"
+          description: "Sisyphus on {{ $labels.host }} has been paused (sisyphus_manager_running == 0) for more than 15 minutes. Resume with `sudo sisyphus ctl resume` when maintenance completes."
+
+      - alert: MirrorSisyphusSyncJobStuckLong
+        expr: >-
+          sisyphus_worker_current_duration_seconds{job="sisyphus_mirrors",worker!~"anaconda|crates\\.io|dart-pub|pytorch-wheels|rust-static"} > 28800
+          or sisyphus_worker_current_duration_seconds{job="sisyphus_mirrors",worker=~"crates\\.io|dart-pub|pytorch-wheels|rust-static"} > 46800
+          or sisyphus_worker_current_duration_seconds{job="sisyphus_mirrors",worker="anaconda"} > 97200
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sisyphus sync job exceeded duration threshold: {{ $labels.host }} / {{ $labels.worker }}"
+          description: "Sync worker {{ $labels.worker }} on {{ $labels.host }} has exceeded its expected runtime envelope (8h default, 13h for 12h jobs, 27h for anaconda). Inspect `sudo sisyphus ctl status {{ $labels.worker }}` and journalctl."
+
+      - alert: MirrorSisyphusWorkerConsecutiveFailures
+        expr: sisyphus_worker_consecutive_failures{job="sisyphus_mirrors"} >= 3
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sisyphus worker failing repeatedly: {{ $labels.host }} / {{ $labels.worker }}"
+          description: "Sync worker {{ $labels.worker }} on {{ $labels.host }} has {{ $value }} consecutive failed sync cycles."
+
+      - alert: MirrorSisyphusQueueBacklogHigh
+        expr: sisyphus_manager_queued_workers{job="sisyphus_mirrors"} >= 20
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sisyphus sync queue backlog high on {{ $labels.host }}"
+          description: "{{ $labels.host }} has {{ $value }} workers queued for more than 30 minutes. Check active sync jobs and upstream latency."
+
+      - alert: MirrorSisyphusRunRecordMissing
+        expr: increase(sisyphus_runlog_record_missing_total{job="sisyphus_mirrors"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sisyphus missed durable completion record: {{ $labels.host }} / {{ $labels.worker }}"
+          description: "Sisyphus on {{ $labels.host }} recovered completion for {{ $labels.worker }} without a runlog JSON file in /var/lib/mirror/sisyphus/runs. Check disk space, permissions, and ExecStopPost sisyphus record logs."
+
+  - name: nix-store
+    rules:
+      - alert: MirrorNixStoreCollectorFailed
+        expr: nix_store_size_collector_success{job=~"node_exporter_.*"} != 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "/nix/store size collector failed on {{ $labels.host }}"
+          description: "The local /nix/store size textfile collector has failed. Check nix-store-size-textfile.service."
+
+      - alert: MirrorNixStoreScanStale
+        expr: time() - nix_store_size_scan_timestamp_seconds{job=~"node_exporter_.*"} > 7200
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "/nix/store size scan is stale on {{ $labels.host }}"
+          description: "The latest successful /nix/store size scan is older than two hours."
+
+  - name: mirror-bandream
+    rules:
+      - alert: MirrorBanDreamSyncFailed
+        expr: mirror_bandream_sync_success{job="node_exporter_mirrors"} != 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BanDream MMDB refresh failed on {{ $labels.host }}"
+          description: "ban-dream-mmdb.service failed to fetch or validate report.mmdb on {{ $labels.host }} for more than 15 minutes. Check `journalctl -u ban-dream-mmdb.service` and mirrorz mTLS credentials."
+
+      - alert: MirrorBanDreamSyncStale
+        expr: |
+          (time() - mirror_bandream_sync_timestamp_seconds{job="node_exporter_mirrors"} > 1800)
+          and mirror_bandream_sync_timestamp_seconds{job="node_exporter_mirrors"} > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "BanDream MMDB refresh is stale on {{ $labels.host }}"
+          description: "The last successful BanDream MMDB refresh on {{ $labels.host }} is older than 30 minutes. Check `systemctl status ban-dream-mmdb.timer ban-dream-mmdb.service`."

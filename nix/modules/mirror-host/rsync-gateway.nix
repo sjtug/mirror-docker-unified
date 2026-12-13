@@ -19,18 +19,24 @@ let
   nets = quadletCfg.networks;
 
   specJson = pkgs.writeText "rsync-gateway-spec-${cfg.site}.json" (
-    builtins.toJSON {
-      input = "${cfg.sisyphus.configFile}";
-      bind = gCfg.bind;
-      s3_url = gCfg.s3Url;
-      s3_region = gCfg.s3Region;
-      database_url = gCfg.databaseUrl;
-      log = {
-        format = gCfg.log.format;
-        target = gCfg.log.target;
-      };
-      extra_endpoints = gCfg.extraEndpoints;
-    }
+    builtins.toJSON (
+      {
+        input = "${cfg.sisyphus.configFile}";
+        default_s3_bucket = cfg.storage.s3.bucket;
+        bind = gCfg.bind;
+        s3_url = gCfg.s3Url;
+        s3_region = gCfg.s3Region;
+        database_url = gCfg.databaseUrl;
+        log = {
+          format = gCfg.log.format;
+          target = gCfg.log.target;
+        };
+        extra_endpoints = gCfg.extraEndpoints;
+      }
+      // lib.optionalAttrs (cfg.sisyphus.templatesFile != null) {
+        templates = "${cfg.sisyphus.templatesFile}";
+      }
+    )
   );
 
   generatedConfig = pkgs.runCommand "rsync-gateway-${cfg.site}.toml" { } ''
@@ -48,24 +54,33 @@ in
       description = "Packaged gateway-gen CLI used to render rsync-gateway.toml.";
     };
 
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8000;
+      description = "TCP port listened on inside the rsync-gateway container.";
+    };
+
     bind = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "0.0.0.0:8000" ];
+      default = [ "0.0.0.0:${toString gCfg.port}" ];
+      defaultText = lib.literalExpression ''[ "0.0.0.0:''${toString config.mirror.rsyncGateway.port}" ]'';
     };
 
     s3Url = lib.mkOption {
       type = lib.types.str;
-      default = "https://s3.jcloud.sjtu.edu.cn";
+      default = cfg.storage.s3.endpoint;
+      defaultText = lib.literalExpression "config.mirror.storage.s3.endpoint";
     };
 
     s3Region = lib.mkOption {
       type = lib.types.str;
-      default = "sjtug";
+      default = cfg.storage.s3.name;
+      defaultText = lib.literalExpression "config.mirror.storage.s3.name";
     };
 
     databaseUrl = lib.mkOption {
       type = lib.types.str;
-      default = "postgres://rsync-sjtug@postgres/rsync-sjtug";
+      default = "postgres://rsync@postgres/rsync";
     };
 
     log = {
@@ -91,7 +106,21 @@ in
         }
       );
       default = { };
-      description = "Optional static endpoints merged on top of endpoints discovered in config.toml.";
+      description = "Optional static endpoints merged on top of endpoints discovered in config.kdl.";
+    };
+
+    s3EnvironmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = cfg.storage.s3.environmentFile;
+      defaultText = lib.literalExpression "config.mirror.storage.s3.environmentFile";
+      description = "Runtime host path to a dotenv file containing S3 credentials.";
+    };
+
+    pgEnvironmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = cfg.postgres.environmentFile;
+      defaultText = lib.literalExpression "config.mirror.postgres.environmentFile";
+      description = "Runtime host path to a dotenv file containing PostgreSQL credentials.";
     };
 
     memoryMax = lib.mkOption {
@@ -108,12 +137,27 @@ in
   };
 
   config = lib.mkIf (cfg.enable && gCfg.enable) {
+    assertions = [
+      {
+        assertion = cfg.postgres.enable;
+        message = "mirror.postgres.enable must be true when mirror.rsyncGateway.enable is true.";
+      }
+      {
+        assertion = gCfg.pgEnvironmentFile != null;
+        message = "mirror.rsyncGateway.pgEnvironmentFile (or mirror.postgres.environmentFile) must be set when mirror.rsyncGateway.enable is true.";
+      }
+      {
+        assertion = gCfg.s3EnvironmentFile != null;
+        message = "mirror.rsyncGateway.s3EnvironmentFile (or mirror.storage.s3.environmentFile) must be set when mirror.rsyncGateway.enable is true.";
+      }
+    ];
+
     virtualisation.quadlet.containers.rsync-gateway =
       lib.recursiveUpdate (quadletLib.withNix2ContainerImage quadletCfg.podman mirrorImages.rsync-gateway)
         {
           unitConfig = {
-            After = [ "sops-install-secrets.service" ];
-            Wants = [ "sops-install-secrets.service" ];
+            After = config.runtimeFiles.readyUnits ++ [ "postgres.service" ];
+            Wants = config.runtimeFiles.readyUnits ++ [ "postgres.service" ];
           };
           containerConfig = {
             ContainerName = "${cfg.site}-rsync-gateway";
@@ -123,8 +167,8 @@ in
             ];
             NetworkAlias = [ "rsync-gateway" ];
             EnvironmentFile = [
-              config.sops.secrets."mirror/mirror-intel.env".path
-              config.sops.secrets."mirror/pg.env".path
+              gCfg.s3EnvironmentFile
+              gCfg.pgEnvironmentFile
             ];
             Environment = {
               RUST_LOG = "info";

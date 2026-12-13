@@ -8,7 +8,7 @@
   writeShellApplication,
 }:
 let
-  cerberusVersion = "v0.4.9";
+  cerberusVersion = "v0.5.0";
   caddyWafVersion = "v0.4.1-sjtug.4";
 in
 (caddy.withPlugins {
@@ -16,7 +16,7 @@ in
     "github.com/sjtug/cerberus@${cerberusVersion}"
     "github.com/fabriziosalmi/caddy-waf=github.com/sjtug/caddy-waf@${caddyWafVersion}"
   ];
-  hash = "sha256-+cuyfC9ifw6jkQPAY/9Mq1XYXWz4wxF4aDuuLS4X0W8=";
+  hash = "sha256-qKCQitbJaE2yzJJ6erDQvJ70e8cJ5zco7pK7iprk/3w=";
 }).overrideAttrs
   (old: {
     passthru = (old.passthru or { }) // {

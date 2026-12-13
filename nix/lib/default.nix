@@ -24,6 +24,11 @@
   # Return abstract path according to project root (two levels above nix/lib/).
   relativeToRoot = lib.path.append ../..;
 
+  # Shared upstream container image pins referenced across multiple host modules.
+  images = {
+    vector = "docker.io/timberio/vector:0.55.0-alpine";
+  };
+
   quadlet = import ./quadlet.nix;
-  gStorageConfigs = import ./g-storage-configs.nix;
+  monitoringConfigs = import ./monitoring-configs.nix;
 }

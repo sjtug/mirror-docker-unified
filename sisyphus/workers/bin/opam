@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=./git-worktree
+source "$WORKER_ROOT/bin/git-worktree"
+
+git_worktree_sync_pre
+
+pushd "${SISYPHUS_path:?SISYPHUS_path is required}" >/dev/null
+archive_mirror="https://${MIRROR_DOMAIN:-${MIRROR_CLONE_SITE:-mirrors.sjtug.sjtu.edu.cn}}/opam-cache"
+printf '\narchive-mirrors: "%s"\n' "$archive_mirror" >> repo
+git config user.name 'SJTUG mirrors'
+git config user.email 'mirrors@sjtug.org'
+git add repo
+if ! git diff --cached --quiet; then
+  git commit -m "update repo"
+fi
+popd >/dev/null
+
+git_worktree_sync_post

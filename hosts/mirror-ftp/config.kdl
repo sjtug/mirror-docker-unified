@@ -1,0 +1,382 @@
+// Sisyphus v0.1.0 repository catalog for `mirror-ftp` (KDL v2.0.0).
+//
+// Runtime daemon settings (log-level, scheduler, metrics, api, executor) live in
+// Nix-generated `/etc/sisyphus/runtime.kdl`; shared templates live in
+// `sisyphus/templates.kdl`.
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "archlinux" interval="4h" source="rsync://mirrors.tuna.tsinghua.edu.cn/archlinux/" {
+    sync path="/srv/mirror/pub/.mirror9/ftp.archlinux.org" {
+        args "-6" "--delay-updates" "--delete-excluded" "--exclude" "deltachat*"
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/archlinux" no-redir-http=#true
+}
+(rsync)repo "centos-stream" interval="6h" source="rsync://mirrors.tuna.tsinghua.edu.cn/centos-stream/" {
+    sync path="/srv/mirror/pub/.mirror1/rsync.stream.centos.org" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "/restricted"
+            - "--exclude" "*/debug/*"
+            - "--exclude" "*/.~tmp~/*"
+            - "--exclude" "*/ppc64le/*"
+            - "--exclude" "*.ppc64le.rpm"
+            - "--exclude" "*/alpha/*"
+            - "--exclude" "*.alpha.rpm"
+            - "--exclude" "*/ia64/*"
+            - "--exclude" "*.ia64.rpm"
+            - "--exclude" "*/ppc/*"
+            - "--exclude" "*.ppc.rpm"
+            - "--exclude" "*/s390/*"
+            - "--exclude" "*.s390.rpm"
+            - "--exclude" "*/s390x/*"
+            - "--exclude" "*.s390x.rpm"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/centos-stream" no-redir-http=#true
+}
+(rsync)repo "debian" interval="6h" source="rsync://ftp2.cn.debian.org/debian/" {
+    sync path="/srv/mirror/pub/.mirror1/ftp.debian.org/debian" {
+        args {
+            - "-6"
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "Archive-Update-in-Progress-*"
+            - "--exclude" "project/trace/ftp"
+            - "--exclude" "/dists/bullseye*"
+            - "--exclude" "/dists/oldoldstable*"
+            - "--exclude" "/dists/Debian11*"
+            - "--exclude" "/zzz-dists/bullseye*"
+            - "--exclude" "/zzz-dists/oldoldstable*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/debian" no-redir-http=#true
+}
+(rsync)repo "debian-cd" interval="1d" source="rsync://cdimage.debian.org/debian-cd/" {
+    sync path="/srv/mirror/pub/.mirror2/cdimage.debian.org" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/alpha/*"
+            - "--exclude" "*/armel/*"
+            - "--exclude" "*/armhf/*"
+            - "--exclude" "*/hppa/*"
+            - "--exclude" "*/ia64/*"
+            - "--exclude" "*/mips*/*"
+            - "--exclude" "*/powerpc/*"
+            - "--exclude" "*/ppc64el/*"
+            - "--exclude" "*/s390*/*"
+            - "--exclude" "*/source/*"
+            - "--exclude" "*/sparc/*"
+        }
+    }
+    serve path="/srv/mirror/debian-cd" no-redir-http=#true
+}
+(rsync)repo "debian-security" interval="2h" source="rsync://rsync.security.debian.org/debian-security/" {
+    sync path="/srv/mirror/pub/.mirror2/security.debian.org" {
+        args {
+            - "-6"
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "/dists/bullseye-security*"
+            - "--exclude" "/dists/oldoldstable-security*"
+            - "--exclude" "*/alpha/*"
+            - "--exclude" "*_alpha.deb"
+            - "--exclude" "*_alpha.udeb"
+            - "--exclude" "*/hppa/*"
+            - "--exclude" "*_hppa.deb"
+            - "--exclude" "*_hppa.udeb"
+            - "--exclude" "*/ia64/*"
+            - "--exclude" "*_ia64.deb"
+            - "--exclude" "*_ia64.udeb"
+            - "--exclude" "*/mips/*"
+            - "--exclude" "*_mips.deb"
+            - "--exclude" "*_mips.udeb"
+            - "--exclude" "*/mipsel/*"
+            - "--exclude" "*_mipsel.deb"
+            - "--exclude" "*_mipsel.udeb"
+            - "--exclude" "*/multi-arch/*"
+            - "--exclude" "*/powerpc/*"
+            - "--exclude" "*_powerpc.deb"
+            - "--exclude" "*_powerpc.udeb"
+            - "--exclude" "*/s390/*"
+            - "--exclude" "*_s390.deb"
+            - "--exclude" "*_s390.udeb"
+            - "--exclude" "*/sparc/*"
+            - "--exclude" "*_sparc.deb"
+            - "--exclude" "*_sparc.udeb"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/debian-security" no-redir-http=#true
+}
+(rsync)repo "deepin" interval="12h" source="rsync://rsync.deepin.com/deepin/" {
+    sync path="/srv/mirror/pub/.mirror9/packages.linuxdeepin.com" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve path="/srv/mirror/deepin" no-redir-http=#true
+}
+(rsync)repo "deepin-cd" interval="12h" source="rsync://rsync.deepin.com/releases/" {
+    sync path="/srv/mirror/pub/.mirror9/cdimage.linuxdeepin.com" {
+        args "--delay-updates" "--delete-excluded" "--exclude" "/20*"
+    }
+    serve path="/srv/mirror/deepin-cd" no-redir-http=#true
+}
+(rsync)repo "fedora/epel" interval="6h" source="rsync://mirrors.tuna.tsinghua.edu.cn/epel/" {
+    sync path="/srv/mirror/pub/.mirror2/download.fedora.redhat.com/pub/fedora/epel" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/ppc/*"
+            - "--exclude" "*/ppc.newkey/*"
+            - "--exclude" "*/ppc64/*"
+            - "--exclude" "*/ppc64.newkey/*"
+            - "--exclude" "*/ppc64le/*"
+            - "--exclude" "*/s390x/*"
+            - "--exclude" "*/testing/*"
+            - "--exclude" "*/debug/*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/fedora/epel" no-redir-http=#true
+}
+(rsync)repo "fedora/linux" interval="12h" source="rsync://mirrors.kernel.org/fedora/" {
+    sync path="/srv/mirror/pub/.mirror2/download.fedora.redhat.com/pub/fedora/linux" {
+        args {
+            - "-6"
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/s390x/*"
+            - "--exclude" "*/armhfp/*"
+            - "--exclude" "*/ppc64le/*"
+            - "--exclude" "*/debug/*"
+            - "--exclude" "*/test/*"
+            - "--exclude" "*/testing/*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/fedora/linux" no-redir-http=#true
+}
+(rsync)repo "linuxmint" interval="6h" source="rsync://rsync-packages.linuxmint.com/packages/" {
+    sync path="/srv/mirror/pub/.mirror1/linuxmint" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve path="/srv/mirror/linuxmint" no-redir-http=#true
+}
+(rsync)repo "linuxmint-cd" interval="12h" source="rsync://mirrors.tuna.tsinghua.edu.cn/linuxmint-cd/" {
+    sync path="/srv/mirror/pub/.mirror2/linuxmint-cd" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "stable/7/*"
+            - "--exclude" "stable/8/*"
+            - "--exclude" "stable/9/*"
+            - "--exclude" "stable/10/*"
+            - "--exclude" "stable/1*"
+            - "--exclude" "stable/20*"
+        }
+    }
+    serve path="/srv/mirror/linuxmint-cd" no-redir-http=#true
+}
+(rsync)repo "mageia" interval="12h" source="rsync://mirrors.kernel.org/mageia/" {
+    sync path="/srv/mirror/pub/.mirror1/mirrors.mageia.org" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/devel/*"
+            - "--exclude" "*/debug/*"
+            - "--exclude" "*/i586/*"
+            - "--exclude" "*/*-i586/"
+            - "--exclude" "*/i686/*"
+            - "--exclude" "*/*-i686/"
+            - "--exclude" "*/*-alpha1-*/*"
+            - "--exclude" "*/*-beta1-*/*"
+            - "--exclude" "*/armv7hl/*"
+            - "--exclude" "*/SRPMS/*"
+            - "--exclude" "/distrib/3/*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/mageia" no-redir-http=#true
+}
+(rsync)repo "opensuse" interval="6h" source="rsync://mirrors.tuna.tsinghua.edu.cn/opensuse/" {
+    sync path="/srv/mirror/pub/.mirror1/download.opensuse.org" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/.*"
+            - "--exclude" "*/ppc/*"
+            - "--exclude" "*/ppc64/*"
+            - "--exclude" "*/ppc64le/*"
+            - "--exclude" "*/s390x/*"
+            - "--exclude" "*/testing/*"
+            - "--exclude" "*/debug/*"
+            - "--exclude" "*/11.4/*"
+            - "--exclude" "*/12.1/*"
+            - "--exclude" "*/12.2/*"
+            - "--exclude" "*/12.3/*"
+            - "--exclude" "*/15.[0-5]/*"
+            - "--exclude" "*/15.[0-5]-test/*"
+            - "--exclude" "*/15.6-test/*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/opensuse" no-redir-http=#true
+}
+(rsync)repo "openvz" interval="12h" source="rsync://ftp.fau.de/openvz/" {
+    sync path="/srv/mirror/pub/.mirror2/download.openvz.org" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve path="/srv/mirror/openvz" no-redir-http=#true
+}
+(rsync)repo "remi" interval="6h" source="rsync://mirrors.tuna.tsinghua.edu.cn/remi/" {
+    sync path="/srv/mirror/pub/.mirror1/rpms.remirepo.net" {
+        args "--delay-updates" "--delete-excluded" "--exclude" "*-debuginfo-*"
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/remi" no-redir-http=#true
+}
+(rsync)repo "ubuntu" interval="4h" source="rsync://mirrors.tuna.tsinghua.edu.cn/ubuntu/" {
+    sync path="/srv/mirror/pub/.mirror2/archive.ubuntu.com" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "Archive-Update-in-Progress-*"
+            - "--exclude" "/dists/trusty*"
+            - "--exclude" "/dists/xenial*"
+            - "--exclude" "/dists/bionic*"
+            - "--exclude" "/dists/focal*"
+            - "--exclude" "/dists/plucky*"
+            - "--exclude" "/dists/questing*"
+        }
+        env ignore_vanish=#true
+    }
+    serve path="/srv/mirror/ubuntu" no-redir-http=#true
+}
+(rsync)repo "ubuntu-cd" interval="6h" source="rsync://releases.ubuntu.com/releases/" {
+    sync path="/srv/mirror/pub/.mirror2/releases.ubuntu.com" {
+        args {
+            - "-6"
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "/14.04*"
+            - "--exclude" "/trusty"
+            - "--exclude" "/.pool/ubuntu-14.04*"
+            - "--exclude" "/16.04*"
+            - "--exclude" "/xenial"
+            - "--exclude" "/.pool/ubuntu-16.04*"
+            - "--exclude" "/18.04*"
+            - "--exclude" "/bionic"
+            - "--exclude" "/.pool/ubuntu-18.04*"
+            - "--exclude" "/20.04*"
+            - "--exclude" "/focal"
+            - "--exclude" "/.pool/ubuntu-20.04*"
+            - "--exclude" "/25.10*"
+            - "--exclude" "/questing"
+            - "--exclude" "/.pool/ubuntu-25.10*"
+        }
+    }
+    serve path="/srv/mirror/ubuntu-cd" no-redir-http=#true
+}
+
+// === rsync (synced /sites/* and /pub/* archives; served via umbrella roots) ===
+(rsync)repo "apache" interval="12h" source="rsync://rsync.apache.org/apache-dist/" {
+    sync path="/srv/mirror/pub/.mirror2/www.apache.org" {
+        args "--delay-updates" "--delete-excluded"
+        env ignore_vanish=#true
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "cpan" interval="1d" source="rsync://mirrors.tuna.tsinghua.edu.cn/CPAN/" {
+    sync path="/srv/mirror/pub/.mirror1/ftp.cpan.org/pub/CPAN" {
+        args "--delay-updates" "--delete-excluded"
+        env ignore_vanish=#true
+    }
+    serve ignore unified="disable"
+}
+
+// === specialized workers (ftpsync, ubuntu-debian-rsync, apt, ostree, s3-sync, crates.io-index) ===
+// Two-stage pruned sync via official rsync.archive.debian.org.
+repo "debian-archive" {
+    sync script="/opt/mirror-workers/bin/ubuntu-debian-rsync" interval="1w" source="rsync://rsync.archive.debian.org/debian-archive/" path="/srv/mirror/pub/.mirror2/archive.debian.org" timeout="6h" {
+        env \
+            ignore_vanish=#true \
+            rsync_filter_file="/opt/mirror-workers/share/rsync/debian-archive.filter"
+    }
+    serve ignore unified="disable"
+}
+
+// === rsync (synced /sites/* and /pub/* archives; served via umbrella roots) ===
+(rsync)repo "elrepo" interval="12h" source="rsync://elrepo.reloumirrors.net/elrepo/" {
+    sync path="/srv/mirror/pub/.mirror1/elrepo.org/linux" {
+        args "--delay-updates" "--delete-excluded" "--exclude" "/restricted"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "internet-drafts" interval="12h" source="rsync://rsync.ietf.org/internet-drafts/" {
+    sync path="/srv/mirror/pub/.mirror1/ftp.ietf.org/internet-drafts" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "knoppix" interval="1d" source="rsync://ftp.uni-kl.de/knoppix/" {
+    sync path="/srv/mirror/sites/www.knoppix.org/knoppix" {
+        args "--delay-updates" "--delete-excluded" "--exclude" "*-debuginfo-*"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "knoppix-dvd" interval="1d" source="rsync://ftp.uni-kl.de/knoppix-dvd/" {
+    sync path="/srv/mirror/sites/www.knoppix.org/knoppix-dvd" {
+        args "--delay-updates" "--delete-excluded" "--exclude" "*-debuginfo-*"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "openldap" interval="1d" source="rsync://ftp.openldap.org/OpenLDAP-ftp/" {
+    sync path="/srv/mirror/pub/.mirror1/ftp.openldap.org/pub/OpenLDAP" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "rfc" interval="12h" source="rsync://rsync.ietf.org/rfc/" {
+    sync path="/srv/mirror/pub/.mirror1/ftp.rfc-editor.org/rfc" {
+        args "--delay-updates" "--delete-excluded"
+    }
+    serve ignore unified="disable"
+}
+(rsync)repo "rpmfusion" interval="12h" source="rsync://download1.rpmfusion.org/rpmfusion/" {
+    sync path="/srv/mirror/pub/.mirror2/download1.rpmfusion.org" {
+        args {
+            - "--delay-updates"
+            - "--delete-excluded"
+            - "--exclude" "*/ppc/*"
+            - "--exclude" "*/ppc.newkey/*"
+            - "--exclude" "*/ppc64/*"
+            - "--exclude" "*/ppc64.newkey/*"
+        }
+        env ignore_vanish=#true
+    }
+    serve ignore unified="disable"
+}
+
+// === external static / umbrella directories ===
+(static)repo "centos" {
+    serve no-redir-http=#true
+}
+(static)repo "epel" {
+    serve no-redir-http=#true unified="disable"
+}
+(static)repo "fedora" {
+    serve no-redir-http=#true unified="disable"
+}
+(static)repo "pub" {
+    serve no-redir-http=#true unified="disable"
+}
+(static)repo "sites" {
+    serve no-redir-http=#true unified="disable"
+}
+
+// === MirrorZ metadata publisher ===
+(mirrorz)repo ".mirrorz"

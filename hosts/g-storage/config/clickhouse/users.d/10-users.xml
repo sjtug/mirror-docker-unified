@@ -17,6 +17,16 @@
             <max_bytes_before_external_sort>1610612736</max_bytes_before_external_sort>
             <max_rows_to_read>0</max_rows_to_read>
         </grafana>
+
+        <!-- Read-only profile for mTLS-proxied analytics queries (e.g. mirror-ftp S3 backfill). -->
+        <backfill>
+            <readonly>2</readonly>
+            <max_execution_time>60</max_execution_time>
+            <max_memory_usage>2147483648</max_memory_usage>
+            <max_bytes_before_external_group_by>1073741824</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>1073741824</max_bytes_before_external_sort>
+            <max_rows_to_read>0</max_rows_to_read>
+        </backfill>
     </profiles>
 
     <users>
@@ -39,5 +49,16 @@
             <profile>grafana</profile>
             <quota>default</quota>
         </grafana>
+
+        <backfill>
+            <password></password>
+            <networks>
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+                <ip>10.89.20.0/24</ip>
+            </networks>
+            <profile>backfill</profile>
+            <quota>default</quota>
+        </backfill>
     </users>
 </clickhouse>

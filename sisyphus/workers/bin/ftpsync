@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+
+dest_path="${SISYPHUS_path:?SISYPHUS_path is required}"
+raw_source="${SISYPHUS_source:?SISYPHUS_source is required}"
+mirrorname="${SISYPHUS_mirrorname:-${MIRROR_DOMAIN:-${MIRROR_CLONE_SITE:-mirror.sjtu.edu.cn}}}"
+rsync_user="${SISYPHUS_rsync_user:-}"
+rsync_password="${SISYPHUS_rsync_password:-}"
+arch_include="${SISYPHUS_arch_include:-}"
+arch_exclude="${SISYPHUS_arch_exclude:-}"
+throughput="${SISYPHUS_ftpsync_throughput:-1Gb}"
+info_maintainer="${SISYPHUS_info_maintainer:-SJTUG Mirror Team <sjtug-mirror-maintainers@googlegroups.com>}"
+info_sponsor="${SISYPHUS_info_sponsor:-Shanghai Jiao Tong University <https://www.sjtu.edu.cn>}"
+info_country="${SISYPHUS_info_country:-CN}"
+info_location="${SISYPHUS_info_location:-Shanghai, China}"
+info_throughput="${SISYPHUS_info_throughput:-$throughput}"
+
+rsync_host=""
+rsync_path="${SISYPHUS_rsync_path:-}"
+
+if [[ "$raw_source" == rsync://* ]]; then
+  stripped="${raw_source#rsync://}"
+  host_part="${stripped%%/*}"
+  path_part="${stripped#*/}"
+  if [[ "$host_part" == *@* ]]; then
+    [ -z "$rsync_user" ] && rsync_user="${host_part%%@*}"
+    host_part="${host_part#*@}"
+  fi
+  rsync_host="$host_part"
+  [ -z "$rsync_path" ] && rsync_path="${path_part%/}"
+elif [[ "$raw_source" == *::* ]]; then
+  host_part="${raw_source%%::*}"
+  path_part="${raw_source#*::}"
+  if [[ "$host_part" == *@* ]]; then
+    [ -z "$rsync_user" ] && rsync_user="${host_part%%@*}"
+    host_part="${host_part#*@}"
+  fi
+  rsync_host="$host_part"
+  [ -z "$rsync_path" ] && rsync_path="${path_part%/}"
+else
+  rsync_host="$raw_source"
+  : "${rsync_path:?SISYPHUS_rsync_path is required when SISYPHUS_source has no module path}"
+fi
+
+apply_rsync_proxy
+
+# Build EXCLUDE string from positional argv (no eval)
+exclude_str=""
+for a in "$@"; do
+  exclude_str+="${exclude_str:+ }$a"
+done
+
+mkdir -p "$dest_path"
+logdir="$(mktemp -d /tmp/ftpsync-log.XXXXXX)"
+cleanup() { rm -rf "$logdir"; }
+trap cleanup EXIT
+
+cat > /app/archvsync/etc/ftpsync.conf <<EOF
+MIRRORNAME="$mirrorname"
+TO="$dest_path"
+RSYNC_HOST="$rsync_host"
+RSYNC_PATH="$rsync_path"
+RSYNC_USER="$rsync_user"
+RSYNC_PASSWORD="$rsync_password"
+LOGDIR="$logdir"
+MAILTO=""
+HUB=false
+ARCH_INCLUDE="$arch_include"
+ARCH_EXCLUDE="$arch_exclude"
+EXCLUDE="$exclude_str"
+INFO_MAINTAINER="$info_maintainer"
+INFO_SPONSOR="$info_sponsor"
+INFO_COUNTRY="$info_country"
+INFO_LOCATION="$info_location"
+INFO_THROUGHPUT="$info_throughput"
+RSYNC_OPTIONS="-prltvHSB8192 --timeout 3600 --stats --no-o --no-g"
+RSYNC_OPTIONS1="--exclude=Packages* --exclude=Sources* --exclude=Release* --exclude=InRelease --exclude=i18n/* --exclude=ls-lR*"
+RSYNC_OPTIONS2="--max-delete=40000 --delay-updates --delete --delete-excluded"
+EOF
+
+# Remove stale lockfile left by a previous aborted container instance.
+rm -f "$dest_path/Archive-Update-in-Progress-$mirrorname" "$dest_path/Archive-Update-Required-$mirrorname"
+
+rc=0
+/app/archvsync/bin/ftpsync || rc=$?
+for f in "$logdir"/*; do
+  [ -f "$f" ] && cat "$f"
+done
+chmod 755 "$dest_path"
+exit "$rc"

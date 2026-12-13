@@ -73,6 +73,39 @@ in
       PodmanArgs = [ "--http-proxy=false" ];
     };
 
+  # Wrap a Quadlet container attrset with host mihomo pull-proxy settings
+  # (`After`/`Wants` on `mihomo.service`, `PodmanArgs = [ "--http-proxy=false" ]`,
+  # and `serviceConfig.Environment` proxy vars) without clobbering existing
+  # `unitConfig`, `containerConfig`, or `serviceConfig` attributes.
+  withPullProxy =
+    mihomoCfg: container:
+    if !mihomoCfg.enable then
+      container
+    else
+      let
+        proxyUrl = "http://${mihomoCfg.localBindAddress}:${toString mihomoCfg.httpPort}";
+        unitCfg = container.unitConfig or { };
+        containerCfg = container.containerConfig or { };
+        serviceCfg = container.serviceConfig or { };
+      in
+      container
+      // {
+        unitConfig = unitCfg // {
+          After = (unitCfg.After or [ ]) ++ [ "mihomo.service" ];
+          Wants = (unitCfg.Wants or [ ]) ++ [ "mihomo.service" ];
+        };
+        containerConfig = containerCfg // {
+          PodmanArgs = (containerCfg.PodmanArgs or [ ]) ++ [ "--http-proxy=false" ];
+        };
+        serviceConfig = serviceCfg // {
+          Environment = (serviceCfg.Environment or [ ]) ++ [
+            "HTTP_PROXY=${proxyUrl}"
+            "HTTPS_PROXY=${proxyUrl}"
+            "NO_PROXY=localhost,127.0.0.1,::1"
+          ];
+        };
+      };
+
   # Content-addressed reference so rebuilding an image changes containerConfig.Image,
   # which changes the generated Quadlet unit text and triggers a systemd restart
   # under system-manager.

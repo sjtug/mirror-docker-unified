@@ -48,7 +48,7 @@ let
       python = pkgs."python${lib.versions.major pythonVersion}${lib.versions.minor pythonVersion}";
 
       mirrorPkgs = pkgs.callPackage (relativeToRoot "nix/packages") {
-        inherit inTreePackageFiles sisyphusSrc;
+        inherit inTreePackageFiles nixLib sisyphusSrc;
         python3Packages = python.pkgs;
       };
 
@@ -132,23 +132,18 @@ let
     };
 
   mkMirrorHostArgs = hostPackages: {
-    mirrorImages = {
-      caddy = hostPackages.image-caddy;
-      git-backend = hostPackages.image-git-backend;
-      rsyncd = hostPackages.image-rsyncd;
-      rsync-gateway = hostPackages.image-rsync-gateway;
-      mirror-intel = hostPackages.image-mirror-intel;
-      sisyphus = hostPackages.image-sisyphus;
-      yadex = hostPackages.image-yadex;
-      frontend-siyuan = hostPackages.image-frontend-siyuan;
-      frontend-zhiyuan = hostPackages.image-frontend-zhiyuan;
-    };
+    mirrorImages =
+      inputs.nixpkgs.lib.mapAttrs'
+        (name: val: inputs.nixpkgs.lib.nameValuePair (inputs.nixpkgs.lib.removePrefix "image-" name) val)
+        (inputs.nixpkgs.lib.filterAttrs (name: _: inputs.nixpkgs.lib.hasPrefix "image-" name) hostPackages);
     mirrorPackages = {
       inherit (hostPackages)
         caddy
         caddy-gen
         clash-geoip
         gateway-gen
+        mirror-workers
+        omniflake-whitelist
         sisyphus
         mirror-repo-size-collector
         validate-ban-dream-mmdb

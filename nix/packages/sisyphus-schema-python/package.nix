@@ -1,4 +1,4 @@
-# PyO3 Python bindings (`sisyphus_schema`) for the canonical Sisyphus TOML schema loader.
+# PyO3 Python bindings (`sisyphus_schema`) for the canonical Sisyphus KDL schema loader.
 #
 # Defaults to the shared pinned `sisyphus.src` gated by existence of the Rust
 # workspace binding crate (`crates/sisyphus-schema-python` + `Cargo.lock`).
@@ -34,28 +34,8 @@ let
     && pathExistsIn sisyphusSrc "crates/sisyphus-schema-python/pyproject.toml";
 
   # Filter local path sources so build artifacts (target/, .git/, etc.) never
-  # enter the Nix store.
-  cleanedSrc =
-    if builtins.isPath sisyphusSrc then
-      lib.cleanSourceWith {
-        src = sisyphusSrc;
-        filter =
-          path: type:
-          let
-            base = baseNameOf (toString path);
-          in
-          !(
-            (
-              type == "directory"
-              && (
-                base == "target" || base == ".git" || base == ".direnv" || base == ".venv" || base == "__pycache__"
-              )
-            )
-            || lib.hasPrefix "result" base
-          );
-      }
-    else
-      sisyphusSrc;
+  # enter the Nix store, reusing the canonical filter from `sisyphus`.
+  cleanedSrc = sisyphus.passthru.cleanSrc sisyphusSrc;
 in
 if !hasBindingCrate then
   null
@@ -102,8 +82,11 @@ else
 
     pythonImportsCheck = [ "sisyphus_schema" ];
 
+    nativeCheckInputs = [ python3Packages.pytestCheckHook ];
+    enabledTestPaths = [ "crates/sisyphus-schema-python/tests/test_sisyphus_schema.py" ];
+
     meta = {
-      description = "Python bindings for the canonical Sisyphus TOML configuration schema loader";
+      description = "Python bindings for the canonical Sisyphus KDL configuration schema loader";
       homepage = "https://git.a-stable.com/SJTUG/sisyphus";
       license = lib.licenses.asl20;
     };

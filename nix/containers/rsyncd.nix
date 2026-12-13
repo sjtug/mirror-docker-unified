@@ -44,7 +44,6 @@ buildImage {
   ];
   config = {
     Env = [ "PATH=/bin:/usr/bin" ];
-    WorkingDir = "/app";
     Cmd = [
       "rsync"
       "--daemon"

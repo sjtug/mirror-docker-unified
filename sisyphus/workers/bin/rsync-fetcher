@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+
+load_dotenv_file /secrets_s3
+load_dotenv_file /secrets_pg
+
+export RUST_LOG="${RUST_LOG:-info}"
+export RUST_BACKTRACE=1
+
+if [ -n "${SISYPHUS_password:-}" ]; then
+  export RSYNC_PASSWORD="$SISYPHUS_password"
+fi
+
+name="${SISYPHUS_name:?SISYPHUS_name is required}"
+src="${SISYPHUS_source:?SISYPHUS_source is required}"
+s3_api="${SISYPHUS_s3_api:-${MIRROR_S3_API:?MIRROR_S3_API is required}}"
+s3_region="${SISYPHUS_s3_region:-${MIRROR_S3_REGION:?MIRROR_S3_REGION is required}}"
+s3_bucket="${SISYPHUS_s3_bucket:-${MIRROR_S3_BUCKET:?MIRROR_S3_BUCKET is required}}"
+pg_url="${SISYPHUS_pg:-${MIRROR_RSYNC_PG:?MIRROR_RSYNC_PG is required}}"
+tmp_path="${SISYPHUS_tmp_path:-${MIRROR_RSYNC_TMP_PATH:-/srv/mirror/rsync_fetcher_tmp}}"
+keep="${SISYPHUS_keep:-1}"
+partial="${SISYPHUS_partial:-2}"
+
+mkdir -p "$tmp_path"
+apply_socks_proxy
+
+/app/rsync_sjtug/rsync-gc \
+  --s3-url "$s3_api" \
+  --s3-region "$s3_region" \
+  --s3-bucket "$s3_bucket" \
+  --s3-prefix "rsync/$name" \
+  --pg-url "$pg_url" \
+  --namespace "$name" \
+  --keep "$keep" \
+  --partial "$partial"
+
+exec /app/rsync_sjtug/rsync-fetcher \
+  --src "$src" \
+  --s3-url "$s3_api" \
+  --s3-region "$s3_region" \
+  --s3-bucket "$s3_bucket" \
+  --s3-prefix "rsync/$name" \
+  --pg-url "$pg_url" \
+  --namespace "$name" \
+  --tmp-path "$tmp_path" \
+  "$@"

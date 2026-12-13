@@ -4,30 +4,51 @@
   self,
   inputs,
   nixLib,
-  mkMirrorHostArgs,
+  withSystem,
   ...
 }:
 let
   inherit (nixLib) relativeToRoot;
+  inherit (inputs.nixpkgs) lib;
 
-  mkHost =
-    hostModule:
+  fleet = import (relativeToRoot "hosts/_fleet/inventory.nix") { inherit lib relativeToRoot; };
+
+  mkFleetHost =
+    name: extraModules:
     let
-      hostArgs = mkMirrorHostArgs self.packages.x86_64-linux;
+      host = fleet.hosts.${name};
     in
-    inputs.system-manager.lib.makeSystemConfig {
-      specialArgs = {
-        inherit
-          self
-          inputs
-          nixLib
-          ;
-        inherit (hostArgs) mirrorImages mirrorPackages;
-      };
-      modules = [ hostModule ];
-    };
+    withSystem "x86_64-linux" (
+      { mirrorHostArgs, ... }:
+      inputs.system-manager.lib.makeSystemConfig {
+        specialArgs = {
+          inherit
+            self
+            inputs
+            nixLib
+            fleet
+            ;
+          inherit (mirrorHostArgs) mirrorImages mirrorPackages;
+        };
+        modules = [
+          {
+            services.mihomo.geoipFile = lib.mkDefault mirrorHostArgs.mirrorPackages.clash-geoip;
+          }
+          host.module
+        ]
+        ++ lib.optional (fleet.mirrors ? ${name}) {
+          mirror = {
+            inherit (host) site domain;
+            sisyphus.configFile = host.configFile;
+          };
+        }
+        ++ extraModules;
+      }
+    );
 in
 {
+  _module.args = { inherit fleet mkFleetHost; };
+
   flake = {
     systemManagerModules = {
       common = relativeToRoot "nix/modules/common";
@@ -35,11 +56,6 @@ in
       monitor-host = relativeToRoot "nix/modules/monitor-host";
     };
 
-    systemConfigs = {
-      mirror-siyuan = mkHost (relativeToRoot "hosts/mirror-siyuan");
-      mirror-zhiyuan = mkHost (relativeToRoot "hosts/mirror-zhiyuan");
-      mirror-ftp = mkHost (relativeToRoot "hosts/mirror-ftp");
-      g-storage = mkHost (relativeToRoot "hosts/g-storage");
-    };
+    systemConfigs = lib.mapAttrs (name: _: mkFleetHost name [ ]) fleet.hosts;
   };
 }

@@ -2,6 +2,7 @@
 { config, lib, ... }:
 let
   cfg = config.mirror;
+  mihomoCfg = config.services.mihomo;
   mtuOpts = lib.optionalAttrs (cfg.networkMtu != null) {
     Options = "mtu=${toString cfg.networkMtu}";
   };
@@ -11,7 +12,20 @@ in
     networkMtu = lib.mkOption {
       type = lib.types.nullOr lib.types.int;
       default = null;
-      description = "Optional bridge MTU applied to Quadlet networks (e.g. 1450 on siyuan).";
+      description = "Optional bridge MTU applied to Quadlet networks (e.g. 1450 on encapsulated links).";
+    };
+
+    networks = {
+      hostMonitorSubnet = lib.mkOption {
+        type = lib.types.str;
+        default = "172.31.0.0/16";
+        description = "CIDR subnet for `host-monitor-net` bridging Caddy to host-native exporters and Sisyphus.";
+      };
+      hostMonitorGateway = lib.mkOption {
+        type = lib.types.str;
+        default = "172.31.0.1";
+        description = "Host gateway IP on `host-monitor-net` bound by native `node_exporter` and `sisyphus`.";
+      };
     };
 
     ipv6ServiceNet = {
@@ -52,8 +66,8 @@ in
       networks = {
         host-monitor-net.networkConfig = {
           Driver = "bridge";
-          Subnet = "172.31.0.0/16";
-          Gateway = "172.31.0.1";
+          Subnet = cfg.networks.hostMonitorSubnet;
+          Gateway = cfg.networks.hostMonitorGateway;
         }
         // mtuOpts;
 
@@ -64,8 +78,8 @@ in
 
         proxy-net.networkConfig = {
           Driver = "bridge";
-          Subnet = "10.89.28.0/24";
-          Gateway = "10.89.28.1";
+          Subnet = mihomoCfg.podmanSubnet;
+          Gateway = mihomoCfg.podmanBindAddress;
         }
         // mtuOpts;
 
@@ -75,11 +89,8 @@ in
           Subnet = cfg.ipv6ServiceNet.subnets;
         }
         // mtuOpts;
-
-        redis-net.networkConfig = {
-          Driver = "bridge";
-        };
-
+      }
+      // lib.optionalAttrs cfg.postgres.enable {
         postgres-net.networkConfig = {
           Driver = "bridge";
         };

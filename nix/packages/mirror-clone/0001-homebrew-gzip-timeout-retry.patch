@@ -1,0 +1,425 @@
+diff --git a/src/homebrew.rs b/src/homebrew.rs
+index dffce07..2a15e22 100644
+--- a/src/homebrew.rs
++++ b/src/homebrew.rs
+@@ -12,14 +12,21 @@ use crate::timeout::{TryTimeoutExt, TryTimeoutFutureExt};
+ use crate::traits::{SnapshotStorage, SourceStorage};
+ 
+ use std::collections::{BTreeMap, HashMap};
++use std::io::Read;
+ use std::time::Duration;
+ 
+ use crate::metadata::SnapshotMeta;
+ use async_trait::async_trait;
++use flate2::read::GzDecoder;
+ use serde::Deserialize;
+-use slog::info;
++use slog::{info, warn};
+ use structopt::StructOpt;
+ 
++const API_SEND_TIMEOUT: Duration = Duration::from_secs(60);
++const API_BODY_TIMEOUT: Duration = Duration::from_secs(180);
++const API_MAX_ATTEMPTS: usize = 3;
++const API_RETRY_BASE: Duration = Duration::from_secs(1);
++
+ #[derive(Debug, Clone, StructOpt)]
+ pub struct HomebrewConfig {
+     #[structopt(long, default_value = "https://formulae.brew.sh/api/formula.json")]
+@@ -77,6 +84,140 @@ impl Homebrew {
+     }
+ }
+ 
++fn decode_maybe_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
++    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
++        let mut decoder = GzDecoder::new(bytes);
++        let mut decoded = Vec::new();
++        decoder.read_to_end(&mut decoded)?;
++        Ok(decoded)
++    } else {
++        Ok(bytes.to_vec())
++    }
++}
++
++fn is_retryable_status(status: reqwest::StatusCode) -> bool {
++    status.is_server_error()
++        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
++        || status == reqwest::StatusCode::REQUEST_TIMEOUT
++}
++
++fn retry_delay(base: Duration, attempt: usize) -> Duration {
++    base * (1u32 << attempt.saturating_sub(1).min(10))
++}
++
++async fn fetch_api_json(
++    client: &reqwest::Client,
++    url: &str,
++    logger: &slog::Logger,
++) -> Result<Vec<u8>> {
++    fetch_api_json_with_policy(
++        client,
++        url,
++        logger,
++        API_SEND_TIMEOUT,
++        API_BODY_TIMEOUT,
++        API_MAX_ATTEMPTS,
++        API_RETRY_BASE,
++    )
++    .await
++}
++
++async fn fetch_api_json_with_policy(
++    client: &reqwest::Client,
++    url: &str,
++    logger: &slog::Logger,
++    send_timeout: Duration,
++    body_timeout: Duration,
++    max_attempts: usize,
++    retry_base: Duration,
++) -> Result<Vec<u8>> {
++    let max_attempts = max_attempts.max(1);
++    for attempt in 1..=max_attempts {
++        let resp = match client
++            .get(url)
++            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
++            .send()
++            .timeout(send_timeout)
++            .await
++            .into_result()
++        {
++            Ok(resp) => resp,
++            Err(err) if attempt < max_attempts => {
++                let delay = retry_delay(retry_base, attempt);
++                warn!(
++                    logger,
++                    "transient error requesting homebrew API {} (attempt {}/{}): {}; retrying in {:?}",
++                    url,
++                    attempt,
++                    max_attempts,
++                    err,
++                    delay
++                );
++                tokio::time::sleep(delay).await;
++                continue;
++            }
++            Err(err) => return Err(err),
++        };
++
++        let status = resp.status();
++        if !status.is_success() {
++            if is_retryable_status(status) && attempt < max_attempts {
++                let delay = retry_delay(retry_base, attempt);
++                warn!(
++                    logger,
++                    "transient HTTP {} fetching homebrew API {} (attempt {}/{}); retrying in {:?}",
++                    status,
++                    url,
++                    attempt,
++                    max_attempts,
++                    delay
++                );
++                tokio::time::sleep(delay).await;
++                continue;
++            }
++            return Err(Error::HTTPError(status));
++        }
++
++        let bytes = match resp.bytes().timeout(body_timeout).await.into_result() {
++            Ok(bytes) => bytes,
++            Err(err) if attempt < max_attempts => {
++                let delay = retry_delay(retry_base, attempt);
++                warn!(
++                    logger,
++                    "transient body read error fetching homebrew API {} (attempt {}/{}): {}; retrying in {:?}",
++                    url,
++                    attempt,
++                    max_attempts,
++                    err,
++                    delay
++                );
++                tokio::time::sleep(delay).await;
++                continue;
++            }
++            Err(err) => return Err(err),
++        };
++
++        match decode_maybe_gzip(&bytes) {
++            Ok(decoded) => return Ok(decoded),
++            Err(err) if attempt < max_attempts => {
++                let delay = retry_delay(retry_base, attempt);
++                warn!(
++                    logger,
++                    "failed decoding homebrew API body from {} (attempt {}/{}): {}; retrying in {:?}",
++                    url,
++                    attempt,
++                    max_attempts,
++                    err,
++                    delay
++                );
++                tokio::time::sleep(delay).await;
++            }
++            Err(err) => return Err(err),
++        }
++    }
++    unreachable!("homebrew API retry loop always returns on final attempt")
++}
++
+ #[async_trait]
+ impl SnapshotStorage<SnapshotMeta> for Homebrew {
+     async fn snapshot(
+@@ -91,19 +232,10 @@ impl SnapshotStorage<SnapshotMeta> for Homebrew {
+ 
+         info!(logger, "fetching API json...");
+         progress.set_message("fetching API json...");
+-        let data = client
+-            .get(&self.config.api_base)
+-            .send()
+-            .timeout(Duration::from_secs(60))
+-            .await
+-            .into_result()?
+-            .text()
+-            .timeout(Duration::from_secs(60))
+-            .await
+-            .into_result()?;
++        let data = fetch_api_json(&client, &self.config.api_base, &logger).await?;
+ 
+         info!(logger, "parsing...");
+-        let formulae: Formulae = serde_json::from_str(&data).unwrap();
++        let formulae: Formulae = serde_json::from_slice(&data)?;
+         let mut snapshots = vec![];
+         for f in formulae.0 {
+             progress.set_message(&f.name);
+@@ -201,11 +333,41 @@ impl SourceStorage<SnapshotMeta, TransferURL> for Homebrew {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use flate2::Compression;
++    use flate2::write::GzEncoder;
+     use indicatif::ProgressBar;
+     use slog::{Discard, Logger, o};
++    use std::io::Write;
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicUsize, Ordering};
+     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+     use tokio::net::TcpListener;
+ 
++    fn test_client() -> reqwest::Client {
++        reqwest::Client::builder().no_proxy().build().unwrap()
++    }
++
++    fn test_logger() -> Logger {
++        Logger::root(Discard, o!())
++    }
++
++    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
++        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
++        encoder.write_all(data).unwrap();
++        encoder.finish().unwrap()
++    }
++
++    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
++        let mut request = Vec::new();
++        let mut buffer = [0; 1024];
++        while !request.ends_with(b"\r\n\r\n") {
++            let read = socket.read(&mut buffer).await.unwrap();
++            assert!(read > 0);
++            request.extend_from_slice(&buffer[..read]);
++        }
++        String::from_utf8(request).unwrap().to_ascii_lowercase()
++    }
++
+     #[tokio::test]
+     async fn redirect_probe_requests_and_consumes_one_byte() {
+         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -266,4 +428,192 @@ mod tests {
+         assert_eq!(transfer_url.0, format!("http://{address}/blob"));
+         server.await.unwrap();
+     }
++
++    #[tokio::test]
++    async fn snapshot_fetches_and_decodes_gzip_api_json() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let payload = br#"[{
++            "name": "a2ps",
++            "versions": { "stable": "4.15.8", "bottle": true },
++            "revision": 0,
++            "bottle": {
++                "stable": {
++                    "rebuild": 0,
++                    "files": {
++                        "arm64_sequoia": {
++                            "url": "https://ghcr.io/v2/homebrew/core/a2ps/blobs/sha256:deadbeef",
++                            "sha256": "deadbeef"
++                        }
++                    }
++                }
++            }
++        }]"#;
++        let compressed = gzip_bytes(payload);
++
++        let server = tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let request = read_http_request(&mut socket).await;
++            assert!(
++                request.contains("\r\naccept-encoding: gzip\r\n"),
++                "expected Accept-Encoding: gzip header in request: {request}"
++            );
++            let header = format!(
++                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                compressed.len()
++            );
++            socket.write_all(header.as_bytes()).await.unwrap();
++            socket.write_all(&compressed).await.unwrap();
++        });
++
++        let mut homebrew = Homebrew::new(HomebrewConfig {
++            api_base: format!("http://{address}/api/formula.json"),
++            arch: "all".to_string(),
++        });
++        let mission = Mission {
++            progress: ProgressBar::hidden(),
++            client: test_client(),
++            logger: test_logger(),
++        };
++
++        let snapshots = homebrew
++            .snapshot(mission, &SnapshotConfig { concurrent_resolve: 1 })
++            .await
++            .unwrap();
++        assert_eq!(snapshots.len(), 1);
++        assert_eq!(snapshots[0].key, "a2ps-4.15.8.arm64_sequoia.bottle.tar.gz");
++        assert_eq!(snapshots[0].checksum.as_deref(), Some("deadbeef"));
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn fetch_api_json_retries_after_server_error_and_body_timeout() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let attempts = Arc::new(AtomicUsize::new(0));
++        let server_attempts = Arc::clone(&attempts);
++
++        let server = tokio::spawn(async move {
++            // Attempt 1: 503 Service Unavailable
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            server_attempts.fetch_add(1, Ordering::SeqCst);
++            socket
++                .write_all(
++                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++
++            // Attempt 2: send headers then stall body past body_timeout
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            server_attempts.fetch_add(1, Ordering::SeqCst);
++            tokio::spawn(async move {
++                let _ = socket
++                    .write_all(
++                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
++                    )
++                    .await;
++                tokio::time::sleep(Duration::from_millis(400)).await;
++            });
++
++            // Attempt 3: uncompressed JSON body succeeds
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            server_attempts.fetch_add(1, Ordering::SeqCst);
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
++                )
++                .await
++                .unwrap();
++        });
++
++        let data = fetch_api_json_with_policy(
++            &test_client(),
++            &format!("http://{address}/api/formula.json"),
++            &test_logger(),
++            Duration::from_secs(2),
++            Duration::from_millis(80),
++            3,
++            Duration::from_millis(10),
++        )
++        .await
++        .unwrap();
++
++        assert_eq!(data, b"[]");
++        assert_eq!(attempts.load(Ordering::SeqCst), 3);
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn fetch_api_json_fails_fast_on_client_error() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let attempts = Arc::new(AtomicUsize::new(0));
++        let server_attempts = Arc::clone(&attempts);
++
++        let server = tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            server_attempts.fetch_add(1, Ordering::SeqCst);
++            socket
++                .write_all(
++                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++        });
++
++        let err = fetch_api_json_with_policy(
++            &test_client(),
++            &format!("http://{address}/api/formula.json"),
++            &test_logger(),
++            Duration::from_secs(2),
++            Duration::from_secs(2),
++            3,
++            Duration::from_millis(10),
++        )
++        .await
++        .unwrap_err();
++
++        assert!(matches!(err, Error::HTTPError(reqwest::StatusCode::NOT_FOUND)));
++        assert_eq!(attempts.load(Ordering::SeqCst), 1);
++        server.await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn snapshot_returns_json_error_on_malformed_body() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json",
++                )
++                .await
++                .unwrap();
++        });
++
++        let mut homebrew = Homebrew::new(HomebrewConfig {
++            api_base: format!("http://{address}/api/formula.json"),
++            arch: "all".to_string(),
++        });
++        let mission = Mission {
++            progress: ProgressBar::hidden(),
++            client: test_client(),
++            logger: test_logger(),
++        };
++
++        let err = homebrew
++            .snapshot(mission, &SnapshotConfig { concurrent_resolve: 1 })
++            .await
++            .unwrap_err();
++        assert!(matches!(err, Error::JsonDecodeError(_)));
++        server.await.unwrap();
++    }
+ }

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/git.bash
+source "$WORKER_ROOT/lib/git.bash"
+
+repo_path="${SISYPHUS_path:?SISYPHUS_path is required}"
+source_url="${SISYPHUS_source:?SISYPHUS_source is required}"
+
+if [[ ! -f "$repo_path/HEAD" ]]; then
+  parent_dir="$(dirname "$repo_path")"
+  mkdir -p "$parent_dir"
+  tmp_clone="$(mktemp -d "$parent_dir/.git-clone.XXXXXX")"
+  trap 'rm -rf "$tmp_clone"' EXIT
+  git clone --mirror "$source_url" "$tmp_clone/repo"
+  rm -rf "$repo_path"
+  mv "$tmp_clone/repo" "$repo_path"
+  rm -rf "$tmp_clone"
+  trap - EXIT
+fi
+
+cd "$repo_path"
+git remote set-url origin "$source_url"
+git config --unset-all remote.origin.fetch || true
+git config --add remote.origin.fetch "+refs/heads/*:refs/heads/*"
+git config --add remote.origin.fetch "+refs/tags/*:refs/tags/*"
+
+git fetch -p origin
+git gc --auto
+
+# Remove upstream remote-tracking and GitHub PR refs (e.g. dpdk).
+git for-each-ref --format 'delete %(refname)' refs/remotes | git update-ref --stdin
+git for-each-ref --format 'delete %(refname)' refs/pull | git update-ref --stdin
+
+git_push_upstream "$repo_path" --mirror

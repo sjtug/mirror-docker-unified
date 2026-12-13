@@ -2,8 +2,9 @@
 # per-site frontend images.
 {
   self,
-  inputs,
   nixLib,
+  fleet,
+  mkMirrorHostArgs,
   ...
 }:
 {
@@ -12,6 +13,7 @@
       pkgs,
       lib,
       system,
+      inputs',
       sisyphusTooling,
       ...
     }:
@@ -23,9 +25,9 @@
         virtualenv-dev
         ;
 
-      containerLib = import ../containers/_lib.nix {
+      containerLib = import (nixLib.relativeToRoot "nix/containers/_lib.nix") {
         inherit pkgs lib;
-        nix2container = inputs.nix2container.packages.${system}.nix2container;
+        nix2container = inputs'.nix2container.packages.nix2container;
       };
 
       containerArgs = {
@@ -48,42 +50,41 @@
           {
             "image-${name}" = import path containerArgs;
           }
-        ) (nixLib.scanPaths ../containers)
+        ) (nixLib.scanPaths (nixLib.relativeToRoot "nix/containers"))
       );
 
       generatedSiteArtifacts = lib.optionalAttrs (system == "x86_64-linux") (
         let
-          siyuanCfg = self.systemConfigs.mirror-siyuan.config.mirror;
-          zhiyuanCfg = self.systemConfigs.mirror-zhiyuan.config.mirror;
-          ftpCfg = self.systemConfigs.mirror-ftp.config.mirror;
+          mirrorConfigs = lib.filterAttrs (_: sc: sc.config.mirror.enable or false) self.systemConfigs;
           pickFile =
             name: path:
             pkgs.runCommand name { } ''
               cp ${path} "$out"
             '';
         in
-        {
-          caddyfile-siyuan = pickFile "Caddyfile.siyuan" siyuanCfg.caddy.generated.caddyfile;
-          caddyfile-zhiyuan = pickFile "Caddyfile.zhiyuan" zhiyuanCfg.caddy.generated.caddyfile;
-          caddyfile-ftp = pickFile "Caddyfile.ftp" ftpCfg.caddy.generated.caddyfile;
-          repositories-siyuan = pickFile "repositories.siyuan.csv" siyuanCfg.caddy.generated.repositoriesCsv;
-          repositories-zhiyuan = pickFile "repositories.zhiyuan.csv" zhiyuanCfg.caddy.generated.repositoriesCsv;
-          repositories-ftp = pickFile "repositories.ftp.csv" ftpCfg.caddy.generated.repositoriesCsv;
-          local-repositories-siyuan = pickFile "local-repositories.siyuan.txt" siyuanCfg.caddy.generated.localRepositoriesTxt;
-          local-repositories-zhiyuan = pickFile "local-repositories.zhiyuan.txt" zhiyuanCfg.caddy.generated.localRepositoriesTxt;
-          local-repositories-ftp = pickFile "local-repositories.ftp.txt" ftpCfg.caddy.generated.localRepositoriesTxt;
-          rsync-gateway-siyuan = siyuanCfg.rsyncGateway.generatedConfig;
-          rsync-gateway-zhiyuan = zhiyuanCfg.rsyncGateway.generatedConfig;
-        }
+        lib.concatMapAttrs (
+          _: sc:
+          let
+            m = sc.config.mirror;
+            inherit (m) site;
+          in
+          {
+            "caddyfile-${site}" = pickFile "Caddyfile.${site}" m.caddy.generated.caddyfile;
+            "repositories-${site}" = pickFile "repositories.${site}.csv" m.caddy.generated.repositoriesCsv;
+            "local-repositories-${site}" =
+              pickFile "local-repositories.${site}.txt" m.caddy.generated.localRepositoriesTxt;
+          }
+          // lib.optionalAttrs m.rsyncGateway.enable {
+            "rsync-gateway-${site}" = m.rsyncGateway.generatedConfig;
+          }
+        ) mirrorConfigs
       );
 
       # Built by the frontend flake's own docker.nix (nix2container).
-      # PUBLIC_SITE_NAME is inlined by Astro/Vite at build time, so each site
-      # needs its own frontend build; both images share the name
-      # mirror-frontend:latest and only one is loaded per host.
+      # Astro/Vite inlines PUBLIC_SITE_NAME, so each full mirror needs its own image.
       frontendImages =
         let
-          frontendPackages = inputs.frontend.packages.${system};
+          frontendPackages = inputs'.frontend.packages;
           frontendFor =
             site:
             frontendPackages.frontend.overrideAttrs (old: {
@@ -98,13 +99,15 @@
               inherit site;
             };
         in
-        {
-          image-frontend-siyuan = frontendImageFor "Siyuan";
-          image-frontend-zhiyuan = frontendImageFor "Zhiyuan";
-        };
-    in
-    {
-      packages = {
+        lib.mapAttrs' (
+          _: h:
+          lib.nameValuePair "image-frontend-${h.site}" (frontendImageFor (lib.strings.toSentenceCase h.site))
+        ) fleet.fullMirrors;
+      # Base packages + container images needed by systemConfigs, exposed via
+      # perSystem `_module.args` so `nix/flake/hosts.nix` never reads back into
+      # `self.packages` (which also includes `generatedSiteArtifacts` from
+      # `self.systemConfigs`).
+      basePackages = {
         inherit virtualenv-dev;
 
         inherit (mirrorPkgs)
@@ -120,7 +123,10 @@
           caddy-gen
           clash-geoip
           gateway-gen
+          genisolist
           mirror-repo-size-collector
+          mirror-workers
+          omniflake-whitelist
           rotate-gitlab-credentials
           validate-ban-dream-mmdb
           yadex
@@ -130,7 +136,11 @@
       // lib.optionalAttrs (sisyphusSchemaPython != null) {
         sisyphus-schema-python = sisyphusSchemaPython;
       }
-      // generatedSiteArtifacts
       // frontendImages;
+    in
+    {
+      _module.args.mirrorHostArgs = mkMirrorHostArgs basePackages;
+
+      packages = basePackages // generatedSiteArtifacts;
     };
 }

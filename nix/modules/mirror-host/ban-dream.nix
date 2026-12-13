@@ -1,6 +1,6 @@
 # Periodic BanDream mirror abuse MMDB sync (`ban-dream-mmdb.{service,timer}`).
 #
-# Reuses each mirror host's NJU `mirrorz-log` mTLS client credentials
+# Reuses each mirror host's `mirrorz-log` mTLS client credentials
 # (`mirror.vector.tlsDir`) to download, exhaustively validate, and atomically
 # publish `report.mmdb` under `mirror.banDream.dataDir`, mounted read-only into
 # Caddy at `/etc/caddy/ban-dream:ro`.
@@ -33,7 +33,10 @@ let
       unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 
       ban_dir="''${BAN_DREAM_DIR:?BAN_DREAM_DIR must be set}"
-      ban_tls="''${BAN_DREAM_TLS_DIR:?BAN_DREAM_TLS_DIR must be set}"
+      ban_tls="''${BAN_DREAM_TLS_DIR:-}"
+      ban_ca="''${BAN_DREAM_TLS_CA:-''${ban_tls:+$ban_tls/ca.crt}}"
+      ban_cert="''${BAN_DREAM_TLS_CERT:-''${ban_tls:+$ban_tls/client.crt}}"
+      ban_key="''${BAN_DREAM_TLS_KEY:-''${ban_tls:+$ban_tls/client.key}}"
       ban_url="''${BAN_DREAM_URL:?BAN_DREAM_URL must be set}"
       host_label="''${BAN_DREAM_HOST_LABEL:-mirror-unknown}"
       textfile_dir="''${BAN_DREAM_TEXTFILE_DIR:-}"
@@ -158,17 +161,17 @@ let
         exit 1
       }
 
-      if [[ ! -r "$ban_tls/ca.crt" || ! -r "$ban_tls/client.crt" || ! -r "$ban_tls/client.key" ]]; then
-        record_failure "mTLS credentials are missing or unreadable in $ban_tls"
+      if [[ -z "$ban_ca" || -z "$ban_cert" || -z "$ban_key" || ! -r "$ban_ca" || ! -r "$ban_cert" || ! -r "$ban_key" ]]; then
+        record_failure "mTLS credentials are missing or unreadable (''${ban_tls:-explicit paths})"
       fi
 
       ban_tmp=$(mktemp "$ban_dir/.report.mmdb.XXXXXXXX")
 
       if ! curl --fail --silent --show-error --proto '=https' --tlsv1.2 \
         --connect-timeout 10 --max-time 120 --retry 1 --retry-max-time 240 --retry-delay 2 \
-        --cert "$ban_tls/client.crt" --key "$ban_tls/client.key" --cacert "$ban_tls/ca.crt" \
+        --cert "$ban_cert" --key "$ban_key" --cacert "$ban_ca" \
         --output "$ban_tmp" "$ban_url"; then
-        record_failure "failed to download BanDream MMDB from $ban_url"
+        record_failure "failed to download BanDream MMDB"
       fi
 
       if [[ ! -s "$ban_tmp" ]]; then
@@ -228,23 +231,35 @@ in
     };
 
     url = lib.mkOption {
-      type = lib.types.str;
-      default = "https://repo.nju.edu.cn:49545/ban-dream/report.mmdb";
-      description = "mTLS HTTPS endpoint serving the BanDream MMDB file.";
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional explicit mTLS HTTPS endpoint serving the BanDream MMDB file; when null, `environmentFile` must provide `BAN_DREAM_URL`.";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional runtime host path to a dotenv file providing `BAN_DREAM_URL`.";
     };
 
     dataDir = lib.mkOption {
       type = lib.types.str;
       default = "${cfg.dataDir}/caddy/ban-dream";
       defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/ban-dream"'';
-      description = "Host directory storing the validated BanDream `report.mmdb` (mounted at `/etc/caddy/ban-dream:ro`).";
+      description = "Host directory storing the validated BanDream `report.mmdb`.";
+    };
+
+    containerDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/etc/caddy/ban-dream";
+      description = "Container mountpoint inside Caddy for BanDream `report.mmdb`.";
     };
 
     tlsDir = lib.mkOption {
       type = lib.types.str;
-      default = cfg.vector.tlsDir;
-      defaultText = lib.literalExpression "config.mirror.vector.tlsDir";
-      description = "Host directory holding the NJU mTLS client credentials (`ca.crt`, `client.crt`, `client.key`).";
+      default = cfg.mirrorzTlsDir;
+      defaultText = lib.literalExpression "config.mirror.mirrorzTlsDir";
+      description = "Host directory holding the mTLS client credentials (`ca.crt`, `client.crt`, `client.key`).";
     };
 
     interval = lib.mkOption {
@@ -262,8 +277,8 @@ in
 
     textfileDir = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = if cfg.collectors.enable then cfg.collectors.textfileDir else null;
-      defaultText = lib.literalExpression "if config.mirror.collectors.enable then config.mirror.collectors.textfileDir else null";
+      default = if cfg.collectors.enable then config.services.nodeExporter.textfileDir else null;
+      defaultText = lib.literalExpression "if config.mirror.collectors.enable then config.services.nodeExporter.textfileDir else null";
       description = "Optional host node_exporter textfile collector directory for `ban_dream_mmdb.prom`.";
     };
 
@@ -276,26 +291,52 @@ in
   };
 
   config = lib.mkIf (cfg.enable && bdCfg.enable) {
+    assertions = [
+      {
+        assertion = bdCfg.url != null || bdCfg.environmentFile != null;
+        message = "Either mirror.banDream.url or mirror.banDream.environmentFile must be set when mirror.banDream.enable is true.";
+      }
+    ];
+
     systemd.tmpfiles.rules = [
       "d ${bdCfg.dataDir} 0755 root root -"
     ]
-    ++ lib.optional (bdCfg.textfileDir != null) "d ${bdCfg.textfileDir} 0755 root root -";
+    ++ lib.optional (
+      bdCfg.textfileDir != null
+      && (
+        !config.services.nodeExporter.enable
+        || bdCfg.textfileDir != config.services.nodeExporter.textfileDir
+      )
+    ) "d ${bdCfg.textfileDir} 0755 root root -";
 
     mirror.caddy.extraVolumes = [
-      "${bdCfg.dataDir}:/etc/caddy/ban-dream:ro"
+      "${bdCfg.dataDir}:${bdCfg.containerDir}:ro"
     ];
 
     systemd.services.ban-dream-mmdb = {
       description = "Refresh BanDream mirror abuse database using mTLS";
       shipLogs = true;
       restartIfChanged = false;
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
+      wants = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
       environment = {
         BAN_DREAM_DIR = bdCfg.dataDir;
-        BAN_DREAM_TLS_DIR = bdCfg.tlsDir;
+        BAN_DREAM_HOST_LABEL = cfg.hostLabel;
+      }
+      // (
+        if cfg.mirrorzTls.caFile != null then
+          {
+            BAN_DREAM_TLS_CA = cfg.mirrorzTls.caFile;
+            BAN_DREAM_TLS_CERT = cfg.mirrorzTls.certFile;
+            BAN_DREAM_TLS_KEY = cfg.mirrorzTls.keyFile;
+          }
+        else
+          {
+            BAN_DREAM_TLS_DIR = bdCfg.tlsDir;
+          }
+      )
+      // lib.optionalAttrs (bdCfg.url != null) {
         BAN_DREAM_URL = bdCfg.url;
-        BAN_DREAM_HOST_LABEL = "mirror-${cfg.site}";
       }
       // lib.optionalAttrs (bdCfg.textfileDir != null) {
         BAN_DREAM_TEXTFILE_DIR = bdCfg.textfileDir;
@@ -313,6 +354,9 @@ in
           bdCfg.dataDir
         ]
         ++ lib.optional (bdCfg.textfileDir != null) bdCfg.textfileDir;
+      }
+      // lib.optionalAttrs (bdCfg.url == null && bdCfg.environmentFile != null) {
+        EnvironmentFile = bdCfg.environmentFile;
       };
     };
 

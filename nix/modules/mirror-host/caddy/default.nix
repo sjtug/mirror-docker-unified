@@ -110,48 +110,65 @@ let
     }) (lib.sort (a: b: a.priority < b.priority) hooks);
 
   specJson = pkgs.writeText "caddy-spec-${cfg.site}.json" (
-    builtins.toJSON {
-      site = cfg.site;
-      site_order = cCfg.siteOrder;
-      storage_container_dir = cfg.storage.containerDir;
-      sites = lib.mapAttrs (_: s: {
-        inherit (s) bases;
-        config = "${s.config}";
-      }) cCfg.sites;
-      global_nodes = coreGlobalNodes ++ sortedPluginGlobalNodes ++ middlewareOrderNodes;
-      site_hooks = {
-        before_common = {
-          http = sortHooks cCfg.siteHooks.beforeCommon.http;
-          https = sortHooks cCfg.siteHooks.beforeCommon.https;
-          subdomain = sortHooks cCfg.siteHooks.beforeCommon.subdomain;
+    builtins.toJSON (
+      {
+        site = cfg.site;
+        site_order = cCfg.siteOrder;
+        storage_container_dir = cfg.storage.containerDir;
+        sites = lib.mapAttrs (_: s: {
+          inherit (s) bases;
+          config = "${s.config}";
+        }) cCfg.sites;
+        global_nodes = coreGlobalNodes ++ sortedPluginGlobalNodes ++ middlewareOrderNodes;
+        site_hooks = {
+          before_common = {
+            http = sortHooks cCfg.siteHooks.beforeCommon.http;
+            https = sortHooks cCfg.siteHooks.beforeCommon.https;
+            subdomain = sortHooks cCfg.siteHooks.beforeCommon.subdomain;
+          };
+          after_common = {
+            http = sortHooks cCfg.siteHooks.afterCommon.http;
+            https = sortHooks cCfg.siteHooks.afterCommon.https;
+            subdomain = sortHooks cCfg.siteHooks.afterCommon.subdomain;
+          };
         };
-        after_common = {
-          http = sortHooks cCfg.siteHooks.afterCommon.http;
-          https = sortHooks cCfg.siteHooks.afterCommon.https;
-          subdomain = sortHooks cCfg.siteHooks.afterCommon.subdomain;
+        upstreams = {
+          frontend = cCfg.upstreams.frontend;
+          sisyphus = cCfg.upstreams.sisyphus;
+          sisyphus_exporter = cCfg.upstreams.sisyphusExporter;
+          node_exporter = cCfg.upstreams.nodeExporter;
+          cadvisor = cCfg.upstreams.cadvisor;
+          mirror_intel = cCfg.upstreams.mirrorIntel;
+          vector = cCfg.upstreams.vector;
+          rsync_gateway = cCfg.upstreams.rsyncGateway;
+          git_backend = cCfg.upstreams.gitBackend;
+          yadex = cCfg.upstreams.yadex;
         };
-      };
-      upstreams = {
-        frontend = cCfg.upstreams.frontend;
-        sisyphus = cCfg.upstreams.sisyphus;
-        sisyphus_exporter = cCfg.upstreams.sisyphusExporter;
-        node_exporter = cCfg.upstreams.nodeExporter;
-        cadvisor = cCfg.upstreams.cadvisor;
-        mirror_intel = cCfg.upstreams.mirrorIntel;
-        vector = cCfg.upstreams.vector;
-        rsync_gateway = cCfg.upstreams.rsyncGateway;
-        git_backend = cCfg.upstreams.gitBackend;
-        yadex = cCfg.upstreams.yadex;
-      };
-      extra_monitor_proxies = cCfg.extraMonitorProxies;
-      root_file_server = cCfg.rootFileServer;
-      http_root_file_server = cCfg.httpRootFileServer;
-      extra_site_nodes = cCfg.extraSiteNodes;
-    }
+        extra_monitor_proxies = cCfg.extraMonitorProxies;
+        root_file_server = cCfg.rootFileServer;
+        http_root_file_server = cCfg.httpRootFileServer;
+        extra_site_nodes = cCfg.extraSiteNodes;
+        mirror_id_header = cCfg.mirrorIdHeader;
+        container_paths = {
+          mirrorz = cCfg.mirrorzContainerDir;
+          well_known = cCfg.wellKnownContainerDir;
+          access_log = cCfg.accessLogContainerPath;
+          admin_address = cCfg.adminAddress;
+        };
+      }
+      // lib.optionalAttrs (cfg.sisyphus.templatesFile != null) {
+        templates = "${cfg.sisyphus.templatesFile}";
+      }
+    )
   );
 
   validationEnvAssignments = lib.concatStringsSep " " (
-    lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}") cCfg.validationEnv
+    lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}") (
+      {
+        CADDY_LOG_PATH = "/tmp/caddy-access-validation.log";
+      }
+      // cCfg.validationEnv
+    )
   );
 
   generatedBundle = pkgs.runCommand "caddy-generated-${cfg.site}" { } ''
@@ -226,7 +243,7 @@ in
             };
             config = lib.mkOption {
               type = lib.types.path;
-              description = "Path to this site's Sisyphus config.toml.";
+              description = "Path to this site's Sisyphus KDL catalog (`config.kdl`).";
             };
           };
         }
@@ -236,10 +253,8 @@ in
 
     siteOrder = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [
-        "siyuan"
-        "zhiyuan"
-      ];
+      default = lib.sort builtins.lessThan (builtins.attrNames cCfg.sites);
+      defaultText = lib.literalExpression "lib.sort builtins.lessThan (builtins.attrNames config.mirror.caddy.sites)";
       description = "Precedence order when resolving duplicate unified repo names across sites.";
     };
 
@@ -250,12 +265,19 @@ in
 
     email = lib.mkOption {
       type = lib.types.str;
-      default = "sjtug-mirror-maintainers@googlegroups.com";
+      default = "";
+      description = "ACME contact email for Caddy TLS certificate issuance.";
     };
 
     certIssuer = lib.mkOption {
       type = lib.types.str;
       default = "acme";
+    };
+
+    mirrorIdHeader = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "x-mirror-id";
+      description = "Response header name advertising `mirror.site` (e.g. `x-mirror-id`, or `null` to omit).";
     };
 
     timeouts = {
@@ -285,15 +307,18 @@ in
       };
       sisyphus = lib.mkOption {
         type = lib.types.str;
-        default = "172.31.0.1:7001";
+        default = "${cfg.sisyphus.hostBindAddress}:${toString cfg.sisyphus.apiPort}";
+        defaultText = lib.literalExpression ''"''${config.mirror.sisyphus.hostBindAddress}:''${toString config.mirror.sisyphus.apiPort}"'';
       };
       sisyphusExporter = lib.mkOption {
         type = lib.types.str;
-        default = "172.31.0.1:8081";
+        default = "${cfg.sisyphus.hostBindAddress}:${toString cfg.sisyphus.exporterPort}";
+        defaultText = lib.literalExpression ''"''${config.mirror.sisyphus.hostBindAddress}:''${toString config.mirror.sisyphus.exporterPort}"'';
       };
       nodeExporter = lib.mkOption {
         type = lib.types.str;
-        default = "172.31.0.1:9100";
+        default = "${cfg.networks.hostMonitorGateway}:${toString config.services.nodeExporter.port}";
+        defaultText = lib.literalExpression ''"''${config.mirror.networks.hostMonitorGateway}:''${toString config.services.nodeExporter.port}"'';
       };
       cadvisor = lib.mkOption {
         type = lib.types.str;
@@ -305,13 +330,15 @@ in
         defaultText = lib.literalExpression ''if config.mirror.mirrorIntel.enable then "mirror-intel:8000" else null'';
       };
       vector = lib.mkOption {
-        type = lib.types.str;
-        default = "vector:9598";
+        type = lib.types.nullOr lib.types.str;
+        default = if cfg.vector.enable then "vector:9598" else null;
+        defaultText = lib.literalExpression ''if config.mirror.vector.enable then "vector:9598" else null'';
       };
       rsyncGateway = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
-        default = if cfg.rsyncGateway.enable then "rsync-gateway:8000" else null;
-        defaultText = lib.literalExpression ''if config.mirror.rsyncGateway.enable then "rsync-gateway:8000" else null'';
+        default =
+          if cfg.rsyncGateway.enable then "rsync-gateway:${toString cfg.rsyncGateway.port}" else null;
+        defaultText = lib.literalExpression ''if config.mirror.rsyncGateway.enable then "rsync-gateway:''${toString config.mirror.rsyncGateway.port}" else null'';
       };
       gitBackend = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -328,6 +355,33 @@ in
     rootFileServer = lib.mkEnableOption "serve mirror.storage.containerDir with file_server browse at / instead of reverse-proxying to frontend";
 
     httpRootFileServer = lib.mkEnableOption "serve mirror.storage.containerDir over plain HTTP at / instead of redirecting unmatched HTTP requests to HTTPS";
+
+    redirectHttpBrowsersToHttps = {
+      enable = lib.mkEnableOption "redirect browser User-Agents on plain HTTP to HTTPS" // {
+        default = true;
+      };
+
+      priority = lib.mkOption {
+        type = lib.types.int;
+        default = 400;
+        description = "Site-hook ordering priority in `siteHooks.afterCommon.http`.";
+      };
+
+      userAgents = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "*Mozilla*"
+          "*Opera*"
+        ];
+        description = "Caddy `header User-Agent` glob patterns redirected from plain HTTP to HTTPS (leaving non-browser package managers/CLI clients on HTTP for `no_redir_http` repos).";
+      };
+
+      excludePaths = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "/.well-known/*" ];
+        description = "Path globs exempted from browser HTTP-to-HTTPS redirection (e.g. ACME HTTP-01 challenges).";
+      };
+    };
 
     extraSiteNodes = lib.mkOption {
       type = lib.types.listOf caddyNodeType;
@@ -358,11 +412,89 @@ in
       default = null;
     };
 
+    dataDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.dataDir}/caddy/data";
+      defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/data"'';
+      description = "Host directory mounted at `/data` in Caddy (ACME certificates, bandwidth-quota DB).";
+    };
+
+    configDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.dataDir}/caddy/config";
+      defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/config"'';
+      description = "Host directory mounted at `/config` in Caddy.";
+    };
+
+    logDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.dataDir}/caddy/log";
+      defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/log"'';
+      description = "Host directory mounted at `/var/log/caddy` in Caddy and edge Vector.";
+    };
+
+    accessLogContainerPath = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/log/caddy/mirrorz/access.log";
+      description = "Container path written by Caddy HTTP access logs (`CADDY_LOG_PATH`).";
+    };
+
+    accessLogHostGlob = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "${cCfg.logDir}/mirrorz/access*.log";
+      description = "Host glob matching Caddy HTTP access logs for `mirror-log-shipper`.";
+    };
+
+    wafLogHostGlob = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "${cCfg.logDir}/waf/*.log";
+      description = "Host glob matching Caddy WAF logs for `mirror-log-shipper`.";
+    };
+
+    blacklistDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${cfg.dataDir}/caddy/waf/blacklist";
+      defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/waf/blacklist"'';
+      description = "Host directory holding mutable Caddy WAF & bandwidth_quota IP/DNS lists.";
+    };
+
+    blacklistContainerDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/etc/caddy/waf/blacklist";
+      description = "Container mountpoint for mutable Caddy WAF & bandwidth_quota IP/DNS lists.";
+    };
+
+    mirrorzContainerDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/www/mirrorz";
+      description = "Container mountpoint for the shared `mirrorz` volume served at `/mirrorz/*`.";
+    };
+
     wellKnownDir = lib.mkOption {
       type = lib.types.str;
       default = "${cfg.dataDir}/caddy/well-known";
       defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/well-known"'';
       description = "Host directory served at `/.well-known/*` (editable directly on the server without redeploying).";
+    };
+
+    wellKnownContainerDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/www/.well-known";
+      description = "Container mountpoint for `wellKnownDir` served at `/.well-known/*`.";
+    };
+
+    adminAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:2019";
+      description = "Caddy admin API address proxied behind `/monitor/caddy/metrics`.";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional host path to an environment file loaded into Caddy (e.g. basicauth hashes, ACME DNS credentials).";
     };
 
     extraVolumes = lib.mkOption {
@@ -463,11 +595,42 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    mirror.caddy.siteHooks.afterCommon.http =
+      lib.mkIf
+        (cCfg.redirectHttpBrowsersToHttps.enable && cCfg.redirectHttpBrowsersToHttps.userAgents != [ ])
+        [
+          {
+            priority = cCfg.redirectHttpBrowsersToHttps.priority;
+            nodes = [
+              {
+                name = "@http_browser_ua";
+                children =
+                  lib.optional (cCfg.redirectHttpBrowsersToHttps.excludePaths != [ ]) (
+                    "not path ${lib.concatStringsSep " " cCfg.redirectHttpBrowsersToHttps.excludePaths}"
+                  )
+                  ++ map (ua: "header User-Agent ${ua}") cCfg.redirectHttpBrowsersToHttps.userAgents;
+              }
+              "redir @http_browser_ua https://{host}{uri} 308"
+            ];
+          }
+        ];
+
     assertions =
       let
         installed = cCfg.package.installedPlugins or [ ];
       in
-      map (plugin: {
+      [
+        {
+          assertion =
+            cCfg.sites ? ${cfg.site} && lib.sort builtins.lessThan cCfg.siteOrder == lib.attrNames cCfg.sites;
+          message = "mirror.caddy.siteOrder must list every site exactly once, including the local site.";
+        }
+        {
+          assertion = cCfg.certIssuer != "acme" || cCfg.email != "";
+          message = "mirror.caddy.email must be set when mirror.caddy.certIssuer is 'acme'.";
+        }
+      ]
+      ++ map (plugin: {
         assertion = lib.elem plugin installed;
         message = ''
           Caddy plugin '${plugin}' is required by an enabled mirror.caddy.plugins submodule,
@@ -477,18 +640,21 @@ in
 
     systemd.tmpfiles.rules = [
       "d ${cfg.dataDir}/caddy 0755 root root -"
-      "d ${cfg.dataDir}/caddy/data 0755 root root -"
-      "d ${cfg.dataDir}/caddy/config 0755 root root -"
-      "d ${cfg.dataDir}/caddy/log 0755 root root -"
+      "d ${cCfg.dataDir} 0755 root root -"
+      "d ${cCfg.configDir} 0755 root root -"
+      "d ${cCfg.logDir} 0755 root root -"
       "d ${cCfg.wellKnownDir} 0755 root root -"
-    ];
+    ]
+    ++ lib.optional (
+      cCfg.plugins.waf.enable || cCfg.plugins.bandwidthQuota.enable
+    ) "d ${cCfg.blacklistDir} 0755 root root -";
 
     virtualisation.quadlet.containers.caddy =
       lib.recursiveUpdate (quadletLib.withNix2ContainerImage quadletCfg.podman mirrorImages.caddy)
         {
-          unitConfig = {
-            After = [ "sops-install-secrets.service" ];
-            Wants = [ "sops-install-secrets.service" ];
+          unitConfig = lib.optionalAttrs (config.runtimeFiles.readyUnits != [ ]) {
+            After = config.runtimeFiles.readyUnits;
+            Wants = config.runtimeFiles.readyUnits;
           };
           containerConfig = {
             ContainerName = "${cfg.site}-caddy";
@@ -499,24 +665,26 @@ in
               nets.host-monitor-net.ref
             ];
             NetworkAlias = [ "caddy" ];
-            EnvironmentFile = [ config.sops.secrets."mirror/caddy.env".path ];
             Environment = {
-              CADDY_LOG_PATH = "/var/log/caddy/mirrorz/access.log";
+              CADDY_LOG_PATH = cCfg.accessLogContainerPath;
             }
             // lib.optionalAttrs (cCfg.goMemLimit != null) {
               GOMEMLIMIT = cCfg.goMemLimit;
             }
             // cCfg.extraEnvironment;
             Volume = [
-              "${cfg.dataDir}/caddy/data:/data"
-              "${cfg.dataDir}/caddy/config:/config"
-              "${cfg.dataDir}/caddy/log:/var/log/caddy"
-              "${vols.mirrorz.ref}:/var/www/mirrorz:ro"
+              "${cCfg.dataDir}:/data"
+              "${cCfg.configDir}:/config"
+              "${cCfg.logDir}:/var/log/caddy"
+              "${vols.mirrorz.ref}:${cCfg.mirrorzContainerDir}:ro"
               "${cCfg.generated.caddyfile}:/etc/caddy/Caddyfile:ro"
-              "${cCfg.wellKnownDir}:/var/www/.well-known:ro"
+              "${cCfg.wellKnownDir}:${cCfg.wellKnownContainerDir}:ro"
               "${cfg.storage.hostDir}:${cfg.storage.containerDir}:ro"
             ]
-            ++ cCfg.extraVolumes;
+            ++ cCfg.extraVolumes
+            ++ lib.optional (
+              cCfg.plugins.waf.enable || cCfg.plugins.bandwidthQuota.enable
+            ) "${cCfg.blacklistDir}:${cCfg.blacklistContainerDir}:ro";
             PublishPort = [
               "80:80"
               "443:443"
@@ -528,6 +696,9 @@ in
             HealthStartPeriod = "40s";
             Ulimit = quadletLib.defaultUlimits;
             LogDriver = "journald";
+          }
+          // lib.optionalAttrs (cCfg.environmentFile != null) {
+            EnvironmentFile = [ cCfg.environmentFile ];
           };
           serviceConfig = {
             Restart = "always";

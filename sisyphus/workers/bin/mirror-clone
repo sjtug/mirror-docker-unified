@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+
+# Only load S3 credentials when targeting S3 (skip for local --target-type file).
+needs_s3=0
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --target-type)
+      if (( i + 1 < ${#args[@]} )) && [ "${args[$((i + 1))]}" = "s3" ]; then
+        needs_s3=1
+      fi
+      ;;
+    --target-type=s3)
+      needs_s3=1
+      ;;
+    --file-base-path|--file-buffer-path)
+      if (( i + 1 < ${#args[@]} )); then
+        mkdir -p "${args[$((i + 1))]}"
+      fi
+      ;;
+    --file-base-path=*|--file-buffer-path=*)
+      mkdir -p "${args[$i]#*=}"
+      ;;
+  esac
+done
+
+if [ "$needs_s3" -eq 1 ]; then
+  load_dotenv_file /secrets_s3
+fi
+
+apply_http_proxy
+
+exec /app/v2/mirror-clone "$@"

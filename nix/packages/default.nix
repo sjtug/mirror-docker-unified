@@ -5,6 +5,7 @@
   lib,
   callPackage,
   inTreePackageFiles ? [ ],
+  nixLib ? import ../lib { inherit lib; },
   sisyphusSrc,
   python3Packages ? null,
 }:
@@ -22,7 +23,14 @@ let
   ) (builtins.readDir ./.);
 
   localPackages =
-    lib.mapAttrs (name: _: callPackage (./. + "/${name}/package.nix") { }) packageDirs
+    lib.mapAttrs (
+      name: _:
+      let
+        pkgFile = ./. + "/${name}/package.nix";
+        args = lib.functionArgs (import pkgFile);
+      in
+      callPackage pkgFile (lib.optionalAttrs (args ? nixLib) { inherit nixLib; })
+    ) packageDirs
     // {
       sisyphus = callPackage ./sisyphus/package.nix { inherit sisyphusSrc; };
     };

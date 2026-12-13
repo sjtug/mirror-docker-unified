@@ -1,0 +1,292 @@
+diff --git a/src/s3.rs b/src/s3.rs
+index 5681171..357433d 100644
+--- a/src/s3.rs
++++ b/src/s3.rs
+@@ -28,6 +28,7 @@ use aws_sdk_s3::{
+     Client as S3Client,
+     config::{Region, RequestChecksumCalculation, timeout::TimeoutConfig},
+     error::SdkError,
++    operation::head_object::HeadObjectError,
+     primitives::ByteStream as S3ByteStream,
+ };
+ use futures_util::{StreamExt, stream};
+@@ -235,6 +236,14 @@ fn is_retryable_s3_error<E>(err: &SdkError<E>) -> bool {
+     }
+ }
+ 
++fn is_head_object_not_found(err: &SdkError<HeadObjectError>) -> bool {
++    matches!(
++        err,
++        SdkError::ServiceError(ctx)
++            if ctx.err().is_not_found() || ctx.raw().status().as_u16() == 404
++    )
++}
++
+ fn retry_backoff(attempt: usize) -> Duration {
+     let shift = attempt.saturating_sub(1).min(6) as u32;
+     let base = S3_BASE_BACKOFF_MS.saturating_mul(1u64 << shift);
+@@ -518,82 +527,77 @@ impl SnapshotStorage<SnapshotMeta> for S3Backend {
+         let logger = mission.logger;
+         let progress = mission.progress;
+ 
+-        let key_set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+-        let mut prefixes: Vec<String> = keys
+-            .iter()
+-            .map(|k| match k.rsplit_once('/') {
+-                Some((dir, _)) => format!("{}/{}/", self.config.prefix, dir),
+-                None => format!("{}/", self.config.prefix),
+-            })
+-            .collect();
+-        prefixes.sort();
+-        prefixes.dedup();
++        let mut unique_keys: Vec<String> = keys.to_vec();
++        unique_keys.sort();
++        unique_keys.dedup();
++
++        if unique_keys.is_empty() {
++            progress.finish_with_message("done");
++            return Ok(Vec::new());
++        }
+ 
+         info!(
+             logger,
+-            "scanning {} S3 prefixes for {} target keys...",
+-            prefixes.len(),
+-            keys.len()
++            "checking {} S3 target keys via HeadObject...",
++            unique_keys.len()
+         );
+ 
+-        let s3_prefix_base = format!("{}/", self.config.prefix);
+-        let max_keys = i32::try_from(self.config.max_keys).unwrap_or(1000);
++        let prefix = self.config.prefix.trim_end_matches('/').to_string();
++        let scan_metadata = self.config.scan_metadata;
+         let concurrency = config.concurrent_resolve.clamp(1, 64);
+ 
+-        let mut futures = stream::iter(prefixes)
+-            .map(|prefix| {
++        let mut futures = stream::iter(unique_keys)
++            .map(|rel_key| {
+                 let bucket = self.config.bucket.clone();
+                 let client = self.client.clone();
+                 let progress = progress.clone();
+-                let s3_prefix_base = s3_prefix_base.clone();
++                let prefix = prefix.clone();
+                 let logger = logger.clone();
+                 async move {
+-                    let mut found = Vec::new();
+-                    let mut continuation_token: Option<String> = None;
+-                    loop {
+-                        let token_for_page = continuation_token.take();
+-                        let resp = retry_s3("list objects (incremental)", &logger, || {
+-                            let mut req = client
+-                                .list_objects_v2()
+-                                .bucket(bucket.clone())
+-                                .prefix(prefix.clone())
+-                                .max_keys(max_keys);
+-                            if let Some(token) = &token_for_page {
+-                                req = req.continuation_token(token.clone());
+-                            }
+-                            async move { req.send().await }
+-                        })
+-                        .await?;
+-                        for item in resp.contents() {
+-                            if let Some(full_key) = item.key()
+-                                && let Some(rel_key) = full_key.strip_prefix(&s3_prefix_base)
+-                            {
+-                                progress.set_message(rel_key);
+-                                found.push(SnapshotMeta {
+-                                    key: rel_key.to_string(),
+-                                    size: item.size().and_then(|x| u64::try_from(x).ok()),
+-                                    md5: parse_single_part_md5_etag(item.e_tag()),
+-                                    ..Default::default()
+-                                });
++                    progress.set_message(&rel_key);
++                    let s3_key = if prefix.is_empty() {
++                        rel_key.clone()
++                    } else {
++                        format!("{}/{}", prefix, rel_key)
++                    };
++                    let resp = retry_s3("head object (incremental)", &logger, || {
++                        let req = client
++                            .head_object()
++                            .bucket(bucket.clone())
++                            .key(s3_key.clone());
++                        async move {
++                            match req.send().await {
++                                Ok(out) => Ok(Some(out)),
++                                Err(err) if is_head_object_not_found(&err) => Ok(None),
++                                Err(err) => Err(err),
+                             }
+                         }
+-                        if let Some(token) = resp.next_continuation_token() {
+-                            continuation_token = Some(token.to_string());
++                    })
++                    .await?;
++                    Ok::<_, Error>(resp.map(|out| {
++                        let last_modified = if scan_metadata {
++                            out.metadata()
++                                .and_then(|metadata| metadata.get("clone-last-modified"))
++                                .and_then(|x| x.parse::<u64>().ok())
+                         } else {
+-                            break;
++                            None
++                        };
++                        SnapshotMeta {
++                            key: rel_key,
++                            size: out.content_length().and_then(|x| u64::try_from(x).ok()),
++                            md5: parse_single_part_md5_etag(out.e_tag()),
++                            last_modified,
++                            ..Default::default()
+                         }
+-                    }
+-                    Ok::<_, Error>(found)
++                    }))
+                 }
+             })
+             .buffer_unordered(concurrency);
+ 
+         let mut snapshots = Vec::new();
+-        while let Some(batch) = futures.next().await {
+-            for item in batch? {
+-                if key_set.contains(item.key.as_str()) {
+-                    snapshots.push(item);
+-                }
++        while let Some(item) = futures.next().await {
++            if let Some(meta) = item? {
++                snapshots.push(meta);
+             }
+         }
+         progress.finish_with_message("done");
+@@ -981,4 +985,131 @@ mod tests {
+         assert_eq!(result.unwrap(), 42);
+         assert_eq!(calls.load(Ordering::SeqCst), 2);
+     }
++
++    #[tokio::test]
++    async fn snapshot_keys_uses_head_object_skips_missing_and_retries_transient_503() {
++        use aws_sdk_s3::config::Credentials;
++        use indicatif::ProgressBar;
++        use std::sync::{
++            Arc,
++            atomic::{AtomicUsize, Ordering},
++        };
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpListener;
++
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let flaky_attempts = Arc::new(AtomicUsize::new(0));
++        let total_requests = Arc::new(AtomicUsize::new(0));
++        let server_flaky = Arc::clone(&flaky_attempts);
++        let server_total = Arc::clone(&total_requests);
++
++        let server = tokio::spawn(async move {
++            // Expect 4 requests total:
++            //   1x HEAD /bucket/flathub/objects/aa/present.commit (deduplicated)
++            //   1x HEAD /bucket/flathub/objects/bb/missing.commit -> 404
++            //   2x HEAD /bucket/flathub/deltas/cc/flaky -> 503 then 200
++            for _ in 0..4 {
++                let (mut socket, _) = listener.accept().await.unwrap();
++                let mut req = Vec::new();
++                let mut buf = [0u8; 1024];
++                while !req.ends_with(b"\r\n\r\n") {
++                    let n = socket.read(&mut buf).await.unwrap();
++                    assert!(n > 0);
++                    req.extend_from_slice(&buf[..n]);
++                }
++                server_total.fetch_add(1, Ordering::SeqCst);
++                let first_line = String::from_utf8_lossy(&req)
++                    .lines()
++                    .next()
++                    .unwrap()
++                    .to_string();
++                assert!(
++                    first_line.starts_with("HEAD "),
++                    "expected HEAD request, got: {first_line}"
++                );
++                let path = first_line.split_whitespace().nth(1).unwrap();
++                let resp = match path {
++                    "/bucket/flathub/objects/aa/present.commit" => {
++                        "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nETag: \"0123456789abcdef0123456789abcdef\"\r\nx-amz-meta-clone-last-modified: 1700000000\r\nConnection: close\r\n\r\n"
++                    }
++                    "/bucket/flathub/objects/bb/missing.commit" => {
++                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++                    }
++                    "/bucket/flathub/deltas/cc/flaky" => {
++                        if server_flaky.fetch_add(1, Ordering::SeqCst) == 0 {
++                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
++                        } else {
++                            "HTTP/1.1 200 OK\r\nContent-Length: 5678\r\nETag: \"fedcba9876543210fedcba9876543210\"\r\nConnection: close\r\n\r\n"
++                        }
++                    }
++                    other => panic!("unexpected S3 path: {other}"),
++                };
++                socket.write_all(resp.as_bytes()).await.unwrap();
++            }
++        });
++
++        let s3_conf = aws_sdk_s3::Config::builder()
++            .behavior_version_latest()
++            .region(Region::new("us-east-1"))
++            .endpoint_url(format!("http://{addr}"))
++            .force_path_style(true)
++            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
++            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
++            .build();
++        let mut backend = S3Backend {
++            config: S3Config {
++                endpoint: format!("http://{addr}"),
++                bucket: "bucket".to_string(),
++                prefix: "flathub".to_string(),
++                prefix_hint_mode: None,
++                scan_metadata: true,
++                max_keys: 1000,
++            },
++            client: S3Client::from_conf(s3_conf),
++        };
++        let mission = Mission {
++            progress: ProgressBar::hidden(),
++            client: reqwest::Client::new(),
++            logger: slog::Logger::root(slog::Discard, slog::o!()),
++        };
++
++        let mut found: Vec<SnapshotMeta> = backend
++            .snapshot_keys(
++                &[
++                    "objects/aa/present.commit".to_string(),
++                    "objects/aa/present.commit".to_string(),
++                    "objects/bb/missing.commit".to_string(),
++                    "deltas/cc/flaky".to_string(),
++                ],
++                mission,
++                &SnapshotConfig {
++                    concurrent_resolve: 1,
++                },
++            )
++            .await
++            .unwrap();
++        found.sort_by(|a, b| a.key.cmp(&b.key));
++
++        assert_eq!(found.len(), 2);
++        assert_eq!(found[0].key, "deltas/cc/flaky");
++        assert_eq!(found[0].size, Some(5678));
++        assert_eq!(
++            found[0].md5.as_deref(),
++            Some("fedcba9876543210fedcba9876543210")
++        );
++        assert_eq!(found[0].last_modified, None);
++
++        assert_eq!(found[1].key, "objects/aa/present.commit");
++        assert_eq!(found[1].size, Some(1234));
++        assert_eq!(
++            found[1].md5.as_deref(),
++            Some("0123456789abcdef0123456789abcdef")
++        );
++        assert_eq!(found[1].last_modified, Some(1700000000));
++
++        assert_eq!(flaky_attempts.load(Ordering::SeqCst), 2);
++        assert_eq!(total_requests.load(Ordering::SeqCst), 4);
++        server.await.unwrap();
++    }
+ }

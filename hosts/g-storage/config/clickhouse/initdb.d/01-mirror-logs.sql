@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS mirror_logs.caddy_access
     upstream_header_ms UInt32 CODEC(T64, ZSTD(6)),
     upstream_resp_ms   UInt32 CODEC(T64, ZSTD(6)),
     cerberus_sec       LowCardinality(String),
-    has_range          UInt8 CODEC(T64, ZSTD(6))
+    cerberus_reason    LowCardinality(String),
+    has_range          UInt8 CODEC(T64, ZSTD(6)),
+    INDEX idx_request_id request_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
@@ -36,6 +38,11 @@ TTL
     toDateTime(ts) + INTERVAL 7 DAY RECOMPRESS CODEC(ZSTD(12)),
     toDateTime(ts) + INTERVAL 180 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+ALTER TABLE mirror_logs.caddy_access
+    ADD COLUMN IF NOT EXISTS cerberus_reason LowCardinality(String) AFTER cerberus_sec;
+ALTER TABLE mirror_logs.caddy_access
+    ADD INDEX IF NOT EXISTS idx_request_id request_id TYPE bloom_filter(0.01) GRANULARITY 4;
 
 -- Long-term hourly traffic & unique-IP rollup (kept 3 years in minimal space).
 CREATE TABLE IF NOT EXISTS mirror_logs.caddy_access_hourly
@@ -86,6 +93,7 @@ CREATE TABLE IF NOT EXISTS mirror_logs.caddy_security_events
     action      LowCardinality(String),
     rule_id     LowCardinality(String),
     reason      LowCardinality(String),
+    request_id  String,
     client_ip   IPv6,
     http_host   LowCardinality(String),
     method      LowCardinality(String),
@@ -94,7 +102,8 @@ CREATE TABLE IF NOT EXISTS mirror_logs.caddy_security_events
     status      UInt16 CODEC(T64, ZSTD(6)),
     score       Int32 CODEC(T64, ZSTD(6)),
     message     String,
-    extra       String
+    extra       String,
+    INDEX idx_request_id request_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
@@ -103,6 +112,11 @@ TTL
     toDateTime(ts) + INTERVAL 7 DAY RECOMPRESS CODEC(ZSTD(12)),
     toDateTime(ts) + INTERVAL 365 DAY DELETE
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+ALTER TABLE mirror_logs.caddy_security_events
+    ADD COLUMN IF NOT EXISTS request_id String AFTER reason;
+ALTER TABLE mirror_logs.caddy_security_events
+    ADD INDEX IF NOT EXISTS idx_request_id request_id TYPE bloom_filter(0.01) GRANULARITY 4;
 
 -- 3. Ephemeral Sisyphus sync worker container logs (sisyphus-sync@<instance>.service).
 -- Ordering by (host, worker, invocation_id, ts) keeps every job run contiguous on disk.

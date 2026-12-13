@@ -1,11 +1,31 @@
 import dataclasses as dc
+import posixpath
 import re
 from typing import override
 
-from build_blocks import *
-from config import DEFAULT_BROWSE_FILE_LIMIT
+from build_blocks import (
+    browse_block,
+    gzip,
+    hidden,
+    log,
+    yadex_route_children,
+)
+from config import DEFAULT_ACCESS_LOG_PATH, DEFAULT_BROWSE_FILE_LIMIT
 from loguru import logger
 from node import Node
+
+
+def strip_repo_suffix(path: str, name: str) -> str | None:
+    """Return parent directory if `path` ends with `/<name>` on a path segment boundary."""
+    norm_path = posixpath.normpath(path)
+    norm_name = name.strip("/")
+    if not norm_path.startswith("/") or not norm_name:
+        return None
+    suffix = f"/{norm_name}"
+    if not norm_path.endswith(suffix):
+        return None
+    root = norm_path[: -len(suffix)]
+    return root or "/"
 
 
 class Repo:
@@ -15,10 +35,12 @@ class Repo:
     def enable_repo_gzip(self) -> bool:  # pyright: ignore[reportReturnType]
         pass
 
-    def as_site(self) -> list[Node]:  # pyright: ignore[reportReturnType]
+    def as_site(self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH) -> list[Node]:  # pyright: ignore[reportReturnType]
         pass
 
-    def as_subdomain(self) -> list[Node]:  # pyright: ignore[reportReturnType]
+    def as_subdomain(
+        self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH
+    ) -> list[Node]:  # pyright: ignore[reportReturnType]
         pass
 
     def get_name(self) -> str:  # pyright: ignore[reportReturnType]
@@ -39,7 +61,12 @@ class FileServerRepo(Repo):
     browse_file_limit: int = DEFAULT_BROWSE_FILE_LIMIT
 
     def real_root(self) -> str:
-        return self.path[: -len(self.name)][:-1]
+        root = strip_repo_suffix(self.path, self.name)
+        if root is None:
+            raise ValueError(
+                f'repo "{self.name}": path {self.path!r} does not end with "/{self.name}"'
+            )
+        return root
 
     def can_consolidate(self, storage_container_dir: str) -> bool:
         return (
@@ -140,12 +167,14 @@ class FileServerRepo(Repo):
         return True
 
     @override
-    def as_subdomain(self) -> list[Node]:
+    def as_subdomain(
+        self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH
+    ) -> list[Node]:
         browse = browse_block(self.browse_file_limit)
         if not self.show_hidden:  # '' or False, hide .*
             return (
                 gzip("/*")
-                + log()
+                + log(access_log_path)
                 + [
                     *self.extra_directives,
                     Node(
@@ -162,7 +191,7 @@ class FileServerRepo(Repo):
         elif isinstance(self.show_hidden, str):  # show specific hidden files
             return (
                 gzip("/*")
-                + log()
+                + log(access_log_path)
                 + [
                     *self.extra_directives,
                     Node(f"@show_hidden path {self.show_hidden}"),
@@ -186,7 +215,7 @@ class FileServerRepo(Repo):
         else:  # do not hide any file
             return (
                 gzip("/*")
-                + log()
+                + log(access_log_path)
                 + [
                     *self.extra_directives,
                     Node(
@@ -243,11 +272,13 @@ class ProxyRepo(Repo):
         return False
 
     @override
-    def as_site(self) -> list[Node]:
-        return self.as_repo() + log()
+    def as_site(self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH) -> list[Node]:
+        return self.as_repo() + log(access_log_path)
 
     @override
-    def as_subdomain(self) -> list[Node]:
+    def as_subdomain(
+        self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH
+    ) -> list[Node]:
         proxy_node = Node(
             f"reverse_proxy {self.proxy_to}",
             [Node("header_up Host {http.reverse_proxy.upstream.hostport}")]
@@ -259,9 +290,9 @@ class ProxyRepo(Repo):
             Node(f"reverse_proxy {self.proxy_to}"),
         ]
         if self.strip_prefix:
-            return log() + [proxy_node, *self.extra_directives]
+            return log(access_log_path) + [proxy_node, *self.extra_directives]
         else:
-            return log() + [*proxy_node_prefix, *self.extra_directives]
+            return log(access_log_path) + [*proxy_node_prefix, *self.extra_directives]
 
     @override
     def get_name(self) -> str:
@@ -298,18 +329,20 @@ class RedirRepo(Repo):
         return False
 
     @override
-    def as_site(self) -> list[Node]:
+    def as_site(self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH) -> list[Node]:
         logger.warning(f"{self.name}: site redirect repo is not supported")
         return []
 
     @override
-    def as_subdomain(self) -> list[Node]:
+    def as_subdomain(
+        self, access_log_path: str = DEFAULT_ACCESS_LOG_PATH
+    ) -> list[Node]:
         redir_always_node = Node(f"redir * {self.target} 302")
         redir_node = Node(f"redir * {self.target}{{uri}} 302")
         if self.always_target:
-            return log() + [redir_always_node, *self.extra_directives]
+            return log(access_log_path) + [redir_always_node, *self.extra_directives]
         else:
-            return log() + [redir_node, *self.extra_directives]
+            return log(access_log_path) + [redir_node, *self.extra_directives]
 
     @override
     def get_name(self) -> str:

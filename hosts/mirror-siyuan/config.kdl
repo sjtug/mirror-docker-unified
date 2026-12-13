@@ -1,0 +1,870 @@
+// Sisyphus v0.1.0 repository catalog for `mirror-siyuan` (KDL v2.0.0).
+//
+// Runtime daemon settings (log-level, scheduler, metrics, api, executor) live in
+// Nix-generated `/etc/sisyphus/runtime.kdl`; shared templates live in
+// `sisyphus/templates.kdl`.
+
+// === rsync-s3 (S3 rsync-fetcher + rsync-gateway) ===
+(rsync-s3)repo "alhp" interval="6h" source="rsync://alhp.dev/alhp" {
+    sync {
+        args "--exclude=*.links.tar.gz*" "--exclude=/other" "--exclude=/sources" "--exclude=/logs"
+    }
+}
+(rsync-s3)repo "bioconductor" interval="11h 20min 1s" source="rsync://mirrors6.tuna.tsinghua.edu.cn/bioconductor/"
+(rsync-s3)repo "bmclapi" interval="6h" source="rsync://rsync.mirrors.ustc.edu.cn/bmclapi" {
+    sync {
+        args "--exclude=*.links.tar.gz*" "--exclude=/other" "--exclude=/sources" "--exclude=/logs"
+    }
+}
+(rsync-s3)repo "debian-cdimage" interval="1d" source="rsync://cdimage.debian.org/cdimage/" {
+    sync {
+        args {
+            - "--exclude=archive/"
+            - "--exclude=daily-*/"
+            - "--exclude=source/"
+            - "--include=.latest"
+            - "--exclude=.*/"
+            - "--exclude=*alpha*"
+            - "--exclude=*armel*"
+            - "--exclude=*hppa*"
+            - "--exclude=*ia64*"
+            - "--exclude=*m68k*"
+            - "--exclude=*mips*"
+            - "--exclude=*powerpc*"
+            - "--exclude=*ppc64*"
+            - "--exclude=*s390*"
+            - "--exclude=*sh4*"
+            - "--exclude=*sparc*"
+            - "--exclude=*-edu-*"
+            - "--exclude=/blends-live"
+            - "--exclude=/cd-sources"
+            - "--exclude=/release"
+            - "--exclude=/experimental-live"
+            - "--exclude=/snapshot*"
+            - "--exclude=/stretch*"
+            - "--exclude=/buster*"
+            - "--exclude=/bullseye*"
+            - "--exclude=/*_di_alpha*"
+            - "--exclude=/*_di_rc*"
+            - "--exclude=/tmp"
+            - "--exclude=/cloud/OpenStack"
+            - "--exclude=/cloud/buster*"
+            - "--exclude=/cloud/bullseye*"
+            - "--exclude=/cloud/test"
+            - "--exclude=/cloud/**/daily"
+            - "--exclude=/ports/7.0"
+            - "--exclude=/ports/8.0"
+            - "--exclude=/ports/9.0"
+            - "--exclude=/ports/10.0"
+            - "--exclude=/ports/11.0"
+            - "--exclude=/ports/archive"
+            - "--exclude=/ports/snapshots"
+            - "--exclude=/ports/tests"
+            - "--exclude=/unofficial/non-free/firmware/lenny"
+            - "--exclude=/unofficial/non-free/firmware/squeeze"
+            - "--exclude=/unofficial/non-free/firmware/wheezy"
+            - "--exclude=/unofficial/non-free/firmware/jessie"
+            - "--exclude=/unofficial/non-free/firmware/stretch"
+            - "--exclude=/unofficial/non-free/firmware/buster"
+            - "--exclude=/unofficial/non-free/firmware/bullseye"
+            - "--include=/unofficial/non-free"
+            - "--exclude=/unofficial/*"
+            - "--exclude=/project*"
+        }
+    }
+}
+(rsync-s3)repo "docker-ce" interval="6h" source="rsync://mirrors6.tuna.tsinghua.edu.cn/docker-ce/" {
+    serve no-redir-http=#true
+}
+(rsync-s3)repo "endeavouros" interval="4h" source="rsync://mirror.csclub.uwaterloo.ca/endeavouros/"
+// Public upstream rsync password documented by upstream.
+(rsync-s3)repo "keyarchos" interval="8w 4d" source="rsync://root@kos.ieisystem.com/wwwroot" {
+    sync {
+        env password="Keyarchos_yum"
+    }
+}
+(rsync-s3)repo "leopardsh" interval="8h 20min 1s" source="rsync://leopard.sh/html" {
+    sync {
+        args "--exclude=/misc/" "--exclude=.DS_Store"
+        env use_proxy=#true
+    }
+}
+// Password is public at https://mxlinux.org/wiki/rsyncserver/mirroring-mx-antix-linux/
+(rsync-s3)repo "mx-packages" interval="6h" source="rsync://rsuser@iso.mxrepo.com/workspace" {
+    sync {
+        env password="T1tpw4rstmr"
+    }
+}
+(rsync-s3)repo "opencloudos" interval="4h" source="rsync://106.55.200.193/opencloudos"
+// Public upstream rsync password documented by openKylin.
+(rsync-s3)repo "openkylin" interval="6h" source="rsync://openkylin@ftp.factory.openkylin.top/openkylin" {
+    sync {
+        env password="b85b3ab60822.11ed-Ok"
+    }
+}
+// Public upstream rsync password documented by openKylin.
+(rsync-s3)repo "openkylin-cdimage" interval="12h" source="rsync://openkylin@ftp.factory.openkylin.top/releases" {
+    sync {
+        env password="b85b3ab60822.11ed-Ok"
+    }
+}
+(rsync-s3)repo "packman" interval="8h" source="rsync://ftp.halifax.rwth-aachen.de/packman/"
+(rsync-s3)repo "racket" interval="12h" source="rsync://mirror.csclub.uwaterloo.ca/racket/racket-installers"
+(rsync-s3)repo "raspberry-pi-os-images" interval="12h" source="rsync://mirrors6.tuna.tsinghua.edu.cn/raspberry-pi-os-images/"
+(rsync-s3)repo "ubuntu-cloud-images" interval="1d" source="rsync://cloud-images.ubuntu.com/cloud-images/" {
+    sync {
+        args {
+            - "--exclude" ".bzr/"
+            - "--exclude" "lost+found/"
+            - "--exclude" "daily/"
+            - "--exclude" "/buildd/"
+            - "--exclude" "8.04*"
+            - "--exclude" "10.*"
+            - "--exclude" "11.*"
+            - "--exclude" "12.*"
+            - "--exclude" "13.*"
+            - "--exclude" "14.*"
+            - "--exclude" "15.*"
+            - "--exclude" "16.*"
+            - "--exclude" "17.*"
+            - "--exclude" "18.*"
+            - "--exclude" "19.*"
+            - "--exclude" "20.*"
+            - "--exclude" "21.*"
+            - "--exclude" "22.10*"
+            - "--exclude" "23.*"
+            - "--exclude" "24.10*"
+            - "--exclude" "25.*"
+            - "--exclude" "27.*"
+            - "--exclude" "hardy/"
+            - "--exclude" "lucid/"
+            - "--exclude" "maverick/"
+            - "--exclude" "natty/"
+            - "--exclude" "oneiric/"
+            - "--exclude" "precise/"
+            - "--exclude" "quantal/"
+            - "--exclude" "raring/"
+            - "--exclude" "saucy/"
+            - "--exclude" "trusty/"
+            - "--exclude" "utopic/"
+            - "--exclude" "vivid/"
+            - "--exclude" "wily/"
+            - "--exclude" "xenial/"
+            - "--exclude" "yakkety/"
+            - "--exclude" "zesty/"
+            - "--exclude" "artful/"
+            - "--exclude" "bionic/"
+            - "--exclude" "cosmic/"
+            - "--exclude" "disco/"
+            - "--exclude" "eoan/"
+            - "--exclude" "focal/"
+            - "--exclude" "groovy/"
+            - "--exclude" "hirsute/"
+            - "--exclude" "impish/"
+            - "--exclude" "kinetic/"
+            - "--exclude" "lunar/"
+            - "--exclude" "mantic/"
+            - "--exclude" "oracular/"
+            - "--exclude" "plucky/"
+            - "--exclude" "questing/"
+            - "--exclude" "tenacious/"
+            - "--exclude" "*ppc64el*"
+            - "--exclude" "*s390x*"
+            - "--exclude" "*armhf*"
+            - "--exclude" "*i386*"
+        }
+    }
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "alpine" interval="4h" source="rsync://mirrors.xtom.hk/alpine/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "/v3.[0-9]/"
+            - "--exclude" "/v3.1[0-9]/"
+            - "--exclude" "/v3.20/"
+            - "--exclude" "/v3.21/"
+        }
+    }
+    serve no-redir-http=#true
+}
+(rsync)repo "anthon" interval="6h" source="rsync://repo-us.aosc.io/anthon" {
+    serve show-hidden="/anthon/.repotest /anthon/.repotest.sha256sum"
+}
+(rsync)repo "archlinuxarm" interval="4h" source="rsync://mirrors.dotsrc.org/archlinuxarm/"
+(rsync)repo "armbian" interval="8h" source="rsync://mirror.aarnet.edu.au/armbian-apt/"
+(rsync)repo "blackarch" interval="12h" source="rsync://ftp.halifax.rwth-aachen.de/blackarch/"
+(rsync)repo "debian-ports" interval="6h" source="rsync://ftp.de.debian.org/debian-ports/"
+(rsync)repo "debian-security" interval="3h" source="rsync://rsync.security.debian.org/debian-security/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "/dists/bullseye-security*"
+            - "--exclude" "/dists/oldoldstable-security*"
+        }
+    }
+    serve no-redir-http=#true
+}
+(rsync)repo "fedora-secondary" interval="6h" source="rsync://mirror.aarnet.edu.au/fedora-secondary/" {
+    sync {
+        args "--exclude" "development/*" "--exclude" "extras/*" "--exclude" "*/debug/*"
+    }
+    serve no-redir-http=#true
+}
+(rsync)repo "manjaro" interval="4h" source="rsync://mirrors.xtom.hk/manjaro/"
+(rsync)repo "openwrt" interval="6h" source="rsync://ftp.halifax.rwth-aachen.de/openwrt-default/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "index.html"
+            - "--exclude" "snapshots/*"
+            - "--exclude" "/releases/faillogs*"
+            - "--exclude" "/releases/17.01*"
+            - "--exclude" "/releases/packages-17.01*"
+            - "--exclude" "/releases/18.06*"
+            - "--exclude" "/releases/packages-18.06*"
+            - "--exclude" "/releases/19.07*"
+            - "--exclude" "/releases/packages-19.07*"
+            - "--exclude" "/releases/21.02*"
+            - "--exclude" "/releases/packages-21.02*"
+            - "--exclude" "/releases/22.03*"
+            - "--exclude" "/releases/packages-22.03*"
+            - "--exclude" "/releases/23.05*"
+            - "--exclude" "/releases/packages-23.05*"
+        }
+    }
+    serve no-redir-http=#true
+}
+(rsync)repo "qt" interval="12h" source="rsync://mirror.aarnet.edu.au/qtproject/" {
+    sync {
+        args "--exclude" "snapshots/*"
+    }
+}
+(rsync)repo "rocky" interval="1d" source="rsync://mirrors.xtom.hk/rocky/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "debug/"
+            - "--exclude" "*-debuginfo-*"
+            - "--exclude" "*-debugsource-*"
+        }
+    }
+}
+// Sync lands under `/srv/mirror/ros/ubuntu` while Caddy serves `/srv/mirror/ros`.
+(rsync)repo "ros" interval="1d" source="rsync.osuosl.org::ros-main" {
+    sync path="/srv/mirror/ros/ubuntu" {
+        env use_proxy=#true
+    }
+    serve path="/srv/mirror/ros"
+}
+// Sync lands under `/srv/mirror/ros2/ubuntu` while Caddy serves `/srv/mirror/ros2`.
+(rsync)repo "ros2" interval="1d" source="rsync://packages.ros.org/ros2-main" {
+    sync path="/srv/mirror/ros2/ubuntu" {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "/conf"
+            - "--exclude" "/db"
+            - "--exclude" "/lists"
+            - "--exclude" "/project"
+            - "--exclude" "/queue"
+            - "--exclude" "/lock"
+            - "--exclude" "/synctest"
+            - "--exclude" "/dists/*/main/source"
+            - "--exclude" "/dists/*/main/binary-i386"
+            - "--exclude" "/dists/xenial"
+            - "--exclude" "/dists/bionic"
+            - "--exclude" "/dists/cosmic"
+            - "--exclude" "/dists/disco"
+            - "--exclude" "/dists/eoan"
+            - "--exclude" "/dists/focal"
+            - "--exclude" "/dists/stretch"
+            - "--exclude" "/dists/buster"
+            - "--exclude" "/dists/jessie"
+            - "--exclude" "/dists/trusty"
+            - "--exclude" "*.dsc"
+            - "--exclude" "*.tar.gz"
+            - "--exclude" "*.tar.xz"
+            - "--exclude" "*.tar.bz2"
+            - "--exclude" "*.asc"
+            - "--exclude" "*_i386.deb"
+            - "--exclude" "*~16.04*"
+            - "--exclude" "*~18.04*"
+            - "--exclude" "*~20.04*"
+            - "--exclude" "*_*xenial*"
+            - "--exclude" "*_*bionic*"
+            - "--exclude" "*_*cosmic*"
+            - "--exclude" "*_*disco*"
+            - "--exclude" "*_*eoan*"
+            - "--exclude" "*_*focal*"
+            - "--exclude" "*_*stretch*"
+            - "--exclude" "*_*buster*"
+        }
+    }
+    serve path="/srv/mirror/ros2"
+}
+(rsync)repo "rpmfusion" interval="8h" source="rsync://mirrors.ocf.berkeley.edu/rpmfusion/" {
+    serve no-redir-http=#true
+}
+(rsync)repo "sury" interval="6h" source="rsync://mirrors.xtom.hk/sury/"
+(rsync)repo "termux" interval="6h" source="rsync://mirror.csclub.uwaterloo.ca/termux/" {
+    sync {
+        args "--exclude" "termux-main-21"
+    }
+}
+(rsync)repo "ubuntu-cdimage" interval="12h" source="rsync://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "daily*"
+            - "--exclude" "pending/"
+            - "--exclude" "snapshot-*/"
+            - "--exclude" "beta/"
+            - "--exclude" "source/"
+            - "--exclude" ".tmp/"
+            - "--exclude" ".manifest-daily"
+            - "--exclude" "/ubuntu-gnome"
+            - "--exclude" "/ubuntu-legacy-server"
+            - "--exclude" "/mythbuntu"
+            - "--exclude" "/ubuntu-core/16"
+            - "--exclude" "/ubuntu-core/18"
+            - "--exclude" "/ubuntu-core/20"
+            - "--exclude" "14.04*"
+            - "--exclude" "trusty/"
+            - "--exclude" "16.04*"
+            - "--exclude" "xenial/"
+            - "--exclude" "18.04*"
+            - "--exclude" "bionic/"
+            - "--exclude" "20.04*"
+            - "--exclude" "focal/"
+            - "--exclude" "22.04.[1-4]/"
+            - "--exclude" "24.04.[1-4]/"
+            - "--exclude" "25.10*"
+            - "--exclude" "questing/"
+            - "--exclude" "27.04*"
+            - "--exclude" "tenacious/"
+            - "--exclude" "*-22.04.[1-4]-*"
+            - "--exclude" "*-24.04.[1-4]-*"
+            - "--exclude" "*-beta-*"
+            - "--exclude" "*-src-*"
+            - "--exclude" "*ppc64el*"
+            - "--exclude" "*s390x*"
+            - "--exclude" "*armhf*"
+            - "--exclude" "*i386*"
+        }
+    }
+}
+(rsync)repo "ubuntu-releases" interval="12h" source="rsync://rsync.releases.ubuntu.com/releases/" {
+    sync {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "/14.04*"
+            - "--exclude" "/trusty"
+            - "--exclude" "/.pool/ubuntu-14.04*"
+            - "--exclude" "/16.04*"
+            - "--exclude" "/xenial"
+            - "--exclude" "/.pool/ubuntu-16.04*"
+            - "--exclude" "/18.04*"
+            - "--exclude" "/bionic"
+            - "--exclude" "/.pool/ubuntu-18.04*"
+            - "--exclude" "/20.04*"
+            - "--exclude" "/focal"
+            - "--exclude" "/.pool/ubuntu-20.04*"
+            - "--exclude" "/25.10*"
+            - "--exclude" "/questing"
+            - "--exclude" "/.pool/ubuntu-25.10*"
+        }
+    }
+}
+(rsync)repo "zorinos-isos" interval="1d" source="rsync://ftp.halifax.rwth-aachen.de/zorinos/" {
+    sync {
+        args "--delete-excluded" "--exclude" "/15" "--exclude" "/16"
+    }
+}
+
+// === clone-s3 & specialized mirror-intel workers ===
+// Two-stage conda sync (`pkgs` then `cloud`); each stage gets 12h inside a 26h overall deadline.
+repo "anaconda" {
+    sync script="/opt/mirror-workers/bin/anaconda" interval="4h" timeout="26h" {
+        args {
+            - "--workers" "4"
+            - "--s3-buffer-path" "/var/cache"
+            - "--print-plan" "100"
+            - "--concurrent-resolve" "8"
+            - "--concurrent-transfer" "8"
+        }
+        env stage_timeout="12h"
+    }
+    serve mirror-intel unified="disable"
+    mirrorz upstream="https://repo.anaconda.com/"
+}
+(clone-s3)repo "astral-wheels" interval="4h" {
+    sync {
+        append-args {
+            - "simple-repository"
+            - "--index-base" "https://wheels.astral.sh/simple/"
+            - "--rewrite-url-prefix" "https://wheels.astral.sh/artifacts/=/astral-wheels/artifacts/"
+        }
+    }
+    mirrorz upstream="https://wheels.astral.sh/simple/"
+}
+(clone-s3)repo "crates.io" interval="1h" prefix="crates.io/crates" {
+    sync timeout="12h" {
+        append-args {
+            - "crates-io"
+            - "--index-git-dir" "/srv/mirror/.mirror-clone-buffer/crates.io/crates-sync.git"
+            - "--index-git-url" "file:///srv/mirror/.mirror-clone-buffer/crates.io/index.git"
+            - "--state-file" "/srv/mirror/.mirror-clone-buffer/crates.io/state.json.gz"
+            - "--full-sync-interval-days" "30"
+        }
+        env use_proxy=#true
+    }
+    mirrorz publish=#false upstream="https://static.crates.io/crates"
+}
+repo "dart-pub" {
+    sync script="/opt/mirror-workers/bin/mirror-clone" interval="3h" path="/srv/mirror/dart-pub" timeout="12h" {
+        args {
+            - "--workers" "4"
+            - "--target-type" "file"
+            - "--file-base-path" "/srv/mirror/dart-pub"
+            - "--file-buffer-path" "/srv/mirror/.mirror-clone-buffer/dart-pub"
+            - "--print-plan" "100"
+            - "--concurrent-transfer" "16"
+            - "dart-pub"
+            - "--base" "https://pub.dev"
+            - "--state-file" "/srv/mirror/.mirror-clone-buffer/dart-pub/state.json"
+            - "--full-sync-interval-days" "30"
+        }
+    }
+    serve mirror-intel
+    mirrorz upstream="https://pub.dev"
+}
+repo "omniflake" {
+    sync script="/opt/mirror-workers/bin/omniflake" interval="6h" source="https://github.com/fzakaria/omniflake.git" path="/srv/mirror/omniflake" timeout="4h" {
+        args "--whitelist" "/etc/omniflake-whitelist.txt"
+        env state_dir="/srv/mirror/.mirror-clone-buffer/omniflake" use_proxy=#true
+    }
+    serve mirror-intel unified="disable"
+}
+(clone-s3)repo "elan" interval="6h" {
+    sync {
+        append-args {
+            - "--s3-scan-metadata" "elan"
+            - "--retain-elan-versions" "5"
+            - "--retain-lean-versions" "10"
+            - "--retain-lean-nightly-versions" "14"
+            - "--retain-glean-versions" "1"
+            - "--retain-proofwidgets-versions" "10"
+        }
+        env use_proxy=#true
+    }
+    mirrorz upstream="https://github.com/leanprover/elan"
+}
+(clone-s3)repo "flathub" interval="12h" {
+    sync {
+        append-args {
+            - "--no-delete"
+            - "--concurrent-resolve" "32"
+            - "--concurrent-transfer" "8"
+            - "flathub"
+            - "--top-packages-limit" "100"
+        }
+    }
+    mirrorz upstream="https://dl.flathub.org/repo"
+}
+(clone-s3)repo "flutter_infra" interval="6h" {
+    sync {
+        append-args {
+            - "--no-delete" "rsync"
+            - "--http-base" "https://mirror.nju.edu.cn/flutter/flutter_infra"
+            - "--rsync-base" "rsync://mirror.nju.edu.cn/flutter/flutter_infra/"
+        }
+    }
+    mirrorz publish=#false upstream="https://mirror.nju.edu.cn/flutter/flutter_infra"
+}
+(clone-s3)repo "ghcup" interval="6h" {
+    sync {
+        append-args {
+            - "--s3-scan-metadata"
+            - "--no-delete" "ghcup"
+            - "--target-mirror" "https://mirror.sjtu.edu.cn/ghcup"
+        }
+        env use_proxy=#true
+    }
+    mirrorz upstream="https://get-ghcup.haskell.org/"
+}
+(clone-s3)repo "gimp" interval="1d" {
+    sync {
+        append-args {
+            - "rsync"
+            - "--http-base" "http://www.mirrorservice.org/sites/ftp.gimp.org/pub/gimp"
+            - "--rsync-base" "rsync://rsync.mirrorservice.org/ftp.gimp.org/pub/gimp/"
+        }
+    }
+    mirrorz upstream="http://www.mirrorservice.org/sites/ftp.gimp.org/pub/gimp"
+}
+(clone-s3)repo "gradle/distributions" interval="3h" {
+    sync {
+        append-args "gradle"
+    }
+    mirrorz upstream="https://services.gradle.org/distributions/"
+}
+(clone-s3)repo "homebrew-bottles" interval="3h" prefix="homebrew-bottles/bottles" {
+    sync {
+        append-args "--concurrent-transfer" "4" "homebrew"
+        env use_proxy=#true
+    }
+    mirrorz upstream="https://ghcr.io/v2/homebrew/core/"
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "homebrew-bottles/api" interval="30min" source="rsync://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api/" {
+    sync {
+        args "--no-motd"
+        env ignore_vanish=#true
+    }
+    mirrorz publish=#false
+}
+
+// === clone-s3 & specialized mirror-intel workers ===
+(clone-s3)repo "kernel" interval="1d" {
+    sync {
+        append-args {
+            - "rsync"
+            - "--http-base" "https://cdn.kernel.org/pub/linux/kernel"
+            - "--rsync-base" "rsync://rsync.kernel.org/pub/linux/kernel/"
+        }
+    }
+    mirrorz upstream="https://cdn.kernel.org/pub/linux/kernel"
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "macports" interval="1d" source="rsync://mirrors.tuna.tsinghua.edu.cn/macports/"
+
+// === clone-s3 & specialized mirror-intel workers ===
+(clone-s3)repo "pypi-packages" interval="1d" {
+    sync {
+        append-args {
+            - "--no-delete"
+            - "--s3-prefix-hint-mode" "pypi"
+            - "pypi"
+            - "--simple-base" "https://pypi.org/simple"
+            - "--package-base" "https://files.pythonhosted.org/packages"
+            - "--top-packages-url" "https://hugovk.dev/top-pypi-packages/top-pypi-packages-30-days.min.json"
+            - "--top-packages-limit" "1000"
+            - "--keep-recent" "10"
+        }
+        env use_proxy=#true
+    }
+    mirrorz upstream="https://files.pythonhosted.org/packages"
+}
+(clone-s3)repo "pytorch-wheels" interval="4h" {
+    sync timeout="12h" {
+        append-args {
+            - "--concurrent-resolve" "8"
+            - "--concurrent-transfer" "4"
+            - "simple-repository"
+            - "--index-base" "https://download.pytorch.org/whl"
+            - "--rewrite-url-prefix" "https://download-r2.pytorch.org/whl/=/pytorch-wheels/"
+            - "--rewrite-url-prefix" "https://download.pytorch.org/whl/=/pytorch-wheels/"
+            - "--rewrite-url-prefix" "https://files.pythonhosted.org/packages/=/pypi-packages/"
+            - "--rewrite-url-prefix" "https://pypi.nvidia.com/=https://pypi.nvidia.cn/"
+        }
+    }
+    mirrorz upstream="https://download.pytorch.org/whl"
+}
+(clone-s3)repo "rust-static" interval="12h" {
+    sync timeout="12h" {
+        append-args "rustup" "--days-to-retain" "90"
+    }
+    mirrorz upstream="https://static.rust-lang.org/"
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "voidlinux" interval="4h" source="rsync://mirrors.tuna.tsinghua.edu.cn/voidlinux/"
+
+// === clone-s3 & specialized mirror-intel workers ===
+(clone-s3)repo "wireshark" interval="1d" {
+    sync {
+        append-args {
+            - "rsync"
+            - "--http-base" "https://2.na.dl.wireshark.org"
+            - "--rsync-base" "rsync://rsync.wireshark.org/wsdl"
+        }
+    }
+    mirrorz upstream="https://2.na.dl.wireshark.org"
+}
+
+// === git (bare git mirrors) ===
+(git)repo "git/doom-emacs.git" interval="2h" source="https://github.com/hlissner/doom-emacs.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/doom-emacs.git"
+    }
+}
+(git)repo "git/dpdk.git" interval="4h" source="http://dpdk.org/git/dpdk" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/dpdk.git"
+    }
+}
+
+// === external HTTP redirects ===
+(redir)repo "git/flake-parts.git" hidden=#true target="https://mirror.sjtu.edu.cn/git/nix-flakes/hercules-ci/flake-parts.git"
+
+// === git (bare git mirrors) ===
+(git)repo "git/nix-flakes/edolstra/flake-compat.git" interval="8h" source="https://github.com/edolstra/flake-compat.git"
+(git)repo "git/nix-flakes/hercules-ci/flake-parts.git" interval="8h" source="https://github.com/hercules-ci/flake-parts.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/flake-parts.git"
+    }
+}
+(git)repo "git/nix-flakes/nix-community/nixpkgs.lib.git" interval="8h" source="https://github.com/nix-community/nixpkgs.lib.git"
+(git)repo "git/nix-flakes/nix-systems/default.git" interval="8h" source="https://github.com/nix-systems/default.git"
+(git)repo "git/nix-flakes/numtide/flake-utils.git" interval="8h" source="https://github.com/numtide/flake-utils.git"
+(git)repo "git/flutter-sdk.git" interval="3h" source="https://github.com/flutter/flutter.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/flutter-sdk.git"
+    }
+}
+(git)repo "git/guix.git" interval="3h" source="https://codeberg.org/guix/guix.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/guix.git"
+    }
+}
+(git)repo "git/homebrew-bundle.git" interval="2h" source="https://github.com/Homebrew/homebrew-bundle.git"
+(git)repo "git/homebrew-install.git" interval="4h" source="https://github.com/Homebrew/install.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/homebrew-install.git"
+    }
+}
+(git)repo "git/homebrew-services.git" interval="4h" source="https://github.com/Homebrew/homebrew-services.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/homebrew-services.git"
+    }
+}
+
+// === lean-git (Lean 4 ecosystem bare git mirrors) ===
+(lean-git)repo "git/lean4-packages/aesop" interval="3h" source="https://github.com/JLimperg/aesop.git"
+(lean-git)repo "git/lean4-packages/batteries" interval="3h" source="https://github.com/leanprover-community/batteries.git"
+(lean-git)repo "git/lean4-packages/doc-gen4" interval="3h" source="https://github.com/leanprover/doc-gen4.git"
+(lean-git)repo "git/lean4-packages/import-graph" interval="3h" source="https://github.com/leanprover-community/import-graph.git"
+(lean-git)repo "git/lean4-packages/lean4-cli" interval="3h" source="https://github.com/leanprover/lean4-cli.git"
+(lean-git)repo "git/lean4-packages/mathematics_in_lean" interval="3h" source="https://github.com/leanprover-community/mathematics_in_lean.git"
+(lean-git)repo "git/lean4-packages/mathematics_in_lean_source" interval="3h" source="https://github.com/avigad/mathematics_in_lean_source.git"
+(lean-git)repo "git/lean4-packages/mathlib4" interval="3h" source="https://github.com/leanprover-community/mathlib4.git"
+(lean-git)repo "git/lean4-packages/ProofWidgets4" interval="3h" source="https://github.com/EdAyers/ProofWidgets4.git"
+(lean-git)repo "git/lean4-packages/quote4" interval="3h" source="https://github.com/gebner/quote4.git"
+(lean-git)repo "git/lean4-packages/std4" interval="3h" source="https://github.com/leanprover/std4.git"
+
+// === git (bare git mirrors) ===
+(git)repo "git/linux.git" interval="4h" source="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/linux.git"
+    }
+}
+(git)repo "git/llvm-project.git" interval="4h" source="https://github.com/llvm/llvm-project.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/llvm-project.git"
+    }
+}
+(git)repo "git/modern-sjtu-thesis.git" interval="2h" source="https://github.com/sjtug/modern-sjtu-thesis"
+(git)repo "git/ohmyzsh.git" interval="2h" source="https://github.com/ohmyzsh/ohmyzsh.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/ohmyzsh.git"
+    }
+}
+(git)repo "git/SJTUBeamer.git" interval="2h" source="https://github.com/sjtug/SJTUBeamer"
+(git)repo "git/SJTUTeX.git" interval="2h" source="https://github.com/sjtug/SJTUTeX"
+(git)repo "git/SJTUThesis.git" interval="2h" source="https://github.com/sjtug/SJTUThesis"
+(git)repo "git/spacemacs.git" interval="2h" source="https://github.com/syl20bnr/spacemacs.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/spacemacs.git"
+    }
+}
+(git)repo "git/spdk.git" interval="2h" source="https://github.com/spdk/spdk"
+(git)repo "git/touying-sjtu.git" interval="2h" source="https://github.com/sjtug/touying-sjtu"
+
+// === github-release & prometheus ===
+(github-release)repo "github/FreeCAD" upstream="FreeCAD/FreeCAD"
+(github-release)repo "github/GNS3" upstream="GNS3/gns3-gui" retain=3
+(github-release)repo "github/Office-Tool" upstream="YerongAI/Office-Tool"
+(github-release)repo "github/PowerShell" upstream="PowerShell/PowerShell"
+repo "github/prometheus" {
+    sync script="/opt/mirror-workers/bin/prometheus" interval="1d" timeout="4h"
+    serve redir-force target="/github-release/prometheus/?mirror_intel_list"
+    mirrorz upstream="https://github.com/prometheus"
+}
+(github-release)repo "github/rubyinstaller2" upstream="oneclick/rubyinstaller2" retain=30
+(github-release)repo "github/SJTUBeamer" upstream="sjtug/SJTUBeamer" retain=30
+(github-release)repo "github/SJTUThesis" upstream="sjtug/SJTUThesis" retain=30
+(github-release)repo "github/vscodium" upstream="VSCodium/vscodium" retain=3
+
+// === rsync (local filesystem rsync mirrors) ===
+// Uses private credentials from `/run/secrets/archlinux-cn.sh` (SOPS-managed).
+(rsync)repo "archlinux-cn" interval="3h" source="sync.repo.archlinuxcn.org::repo" {
+    sync {
+        args {
+            - "-rtlivH"
+            - "--delete-after"
+            - "--delay-updates"
+            - "--safe-links"
+            - "--max-delete=1000"
+            - "--timeout=600"
+            - "--contimeout=600"
+        }
+        env \
+            rsync_custom_flags=#true \
+            rsync_cred_file="/run/secrets/archlinux-cn.sh" \
+            rsync_password_env="ARCHLINUXCN_PASSWORD" \
+            rsync_source_user_env="ARCHLINUXCN_USERNAME"
+    }
+    mirrorz upstream="rsync://sync.repo.archlinuxcn.org/repo/"
+}
+
+// === specialized workers (ftpsync, ubuntu-debian-rsync, apt, ostree, s3-sync, crates.io-index) ===
+repo "crates.io-index" {
+    sync script="/opt/mirror-workers/bin/crates-io-index" interval="10min" source="https://github.com/rust-lang/crates.io-index.git" path="/srv/mirror/crates.io-index" timeout="2h" {
+        env \
+            api_url="https://crates.io" \
+            dl_url="https://mirror.sjtu.edu.cn/crates.io/crates/{crate}/{crate}-{version}.crate" \
+            state_dir="/srv/mirror/.mirror-clone-buffer/crates.io" \
+            use_proxy=#true
+    }
+    serve {
+        extra-directives {
+            - #"header Cache-Control "public, max-age=60""#
+            - #"header /crates.io-index/config.json Cache-Control "public, max-age=3600""#
+        }
+    }
+}
+repo "debian" {
+    sync script="/opt/mirror-workers/bin/ftpsync" interval="4h" source="mirrors6.tuna.tsinghua.edu.cn" path="/srv/mirror/debian" timeout="6h" {
+        args {
+            - "--exclude=/dists/bullseye*"
+            - "--exclude=/dists/oldoldstable*"
+            - "--exclude=/dists/Debian11*"
+            - "--exclude=/zzz-dists/bullseye*"
+            - "--exclude=/zzz-dists/oldoldstable*"
+        }
+        env rsync_path="debian"
+    }
+    serve no-redir-http=#true
+}
+repo "pop-os" {
+    sync script="/opt/mirror-workers/bin/apt" interval="6h" source="https://apt.pop-os.org" path="/srv/mirror/pop-os" timeout="6h" {
+        env \
+            apt_mirror_path="/srv/mirror/apt_mirror_path" \
+            arch="all,arm64,amd64,i386,src" \
+            repo="proprietary:jammy:main,proprietary:noble:main,proprietary:resolute:main,release:jammy:main,release:noble:main,release:resolute:main,staging/master:jammy:main,staging/master:noble:main,staging/master:resolute:main,staging-proprietary:jammy:main,staging-proprietary:noble:main,staging-proprietary:resolute:main"
+    }
+}
+repo "ubuntu-ports" {
+    sync script="/opt/mirror-workers/bin/ubuntu-debian-rsync" interval="6h" source="rsync://rsync.ports.ubuntu.com/ubuntu-ports/" path="/srv/mirror/ubuntu-ports" timeout="6h" {
+        args {
+            - "--delete-excluded"
+            - "--exclude" "/dists/trusty*"
+            - "--exclude" "/dists/xenial*"
+            - "--exclude" "/dists/bionic*"
+            - "--exclude" "/dists/focal*"
+            - "--exclude" "/dists/plucky*"
+            - "--exclude" "/dists/questing*"
+        }
+    }
+    serve no-redir-http=#true
+}
+
+// === external HTTP redirects ===
+(redir)repo "apache" hidden=#true target="{scheme}://dlcdn.apache.org"
+(ftp-redir)repo "archlinux"
+(redir)repo "centos" hidden=#true target="https://repo.huaweicloud.com/centos/"
+(ftp-redir)repo "debian-cd"
+(ftp-redir)repo "deepin" {
+    serve no-redir-http=#true
+}
+(ftp-redir)repo "deepin-cd"
+(ftp-redir)repo "fedora" hidden=#true {
+    serve no-redir-http=#true
+}
+(ftp-redir)repo "fedora/epel" {
+    serve no-redir-http=#true
+}
+(ftp-redir)repo "fedora/linux" {
+    serve no-redir-http=#true
+}
+
+// === external mirror-intel endpoints ===
+(mirror-intel)repo "flutter" hidden=#true {
+    mirrorz link-to="flutter_infra"
+}
+(mirror-intel)repo "flutter_infra_release" hidden=#true
+
+// === external HTTP redirects ===
+(redir)repo "linuxbrew-bottles" hidden=#true target="https://mirror.sjtu.edu.cn/homebrew-bottles"
+(ftp-redir)repo "linuxmint"
+(ftp-redir)repo "linuxmint-cd"
+(ftp-redir)repo "mageia" hidden=#true
+(redir)repo "manjarostable" hidden=#true target="https://mirror.sjtu.edu.cn/manjaro/stable"
+(redir)repo "maven-central" hidden=#true target="https://repo.maven.apache.org/maven2"
+(redir)repo "nodejs-release" hidden=#true target="https://nodejs.org/dist"
+(redir)repo "npm-registry" hidden=#true target="https://registry.npmjs.org"
+(redir)repo "openeuler" hidden=#true target="https://mirrors.cernet.edu.cn/openeuler" {
+    serve no-redir-http=#true
+}
+(ftp-redir)repo "opensuse" {
+    serve no-redir-http=#true
+}
+(ftp-redir)repo "openvz"
+(ftp-redir)repo "remi" {
+    serve no-redir-http=#true
+}
+(redir)repo "scientific" hidden=#true target="https://mirrors.ustc.edu.cn/scientificlinux/"
+(redir)repo "ubuntu" target="{scheme}://ftp.sjtu.edu.cn/ubuntu/" {
+    serve no-redir-http=#true
+}
+(redir)repo "ubuntu-cd" hidden=#true target="https://mirror.sjtu.edu.cn/ubuntu-cdimage/"
+
+// === external mirror-intel endpoints ===
+(mirror-intel)repo "fedora-iot" {
+    mirrorz upstream="https://d2ju0wfl996cmc.cloudfront.net"
+}
+(mirror-intel)repo "github-release" {
+    mirrorz upstream="https://github.com"
+}
+(mirror-intel)repo "guix" {
+    mirrorz upstream="https://ci.guix.gnu.org"
+}
+(mirror-intel)repo "guix-bordeaux" {
+    mirrorz upstream="https://bordeaux.guix.gnu.org"
+}
+(mirror-intel)repo "nix-channels/store" {
+    mirrorz upstream="https://cache.nixos.org"
+}
+(mirror-intel)repo "opam-cache" {
+    mirrorz upstream="https://opam.ocaml.org/cache"
+}
+(mirror-intel)repo "pypi/web/simple" {
+    mirrorz upstream="https://pypi.org/simple"
+}
+(mirror-intel)repo "sjtug-internal" {
+    mirrorz publish=#false
+}
+
+// === MirrorZ metadata publisher ===
+(mirrorz)repo ".mirrorz"
+
+// === external static / umbrella directories ===
+(static)repo "dragonflybsd" hidden=#true
+
+// === rsync (synced /sites/* and /pub/* archives; served via umbrella roots) ===
+(rsync)repo "dragonflybsd/dports" interval="12h" source="rsync://avalon.dragonflybsd.org/dports/" {
+    sync {
+        env use_proxy=#true
+    }
+    serve ignore
+}
+(rsync)repo "dragonflybsd/iso-images" interval="1d" source="rsync://avalon.dragonflybsd.org/iso-images/" {
+    sync {
+        args "--exclude" "tmp"
+        env use_proxy=#true
+    }
+    serve ignore
+}

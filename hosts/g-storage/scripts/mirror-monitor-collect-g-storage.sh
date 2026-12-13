@@ -3,8 +3,8 @@ set -euo pipefail
 
 OUT_DIR=${MIRROR_MONITOR_TEXTFILE_DIR:-/var/lib/mirror-monitor/textfile_collector}
 OUT_FILE="$OUT_DIR/mirror_storage_tgt.prom"
-TARGET_IQN=${MIRROR_STORAGE_TARGET_IQN:-iqn.2025-05.cn.edu.sjtu.mirror:storage.data55t}
-BACKING_STORE=${MIRROR_STORAGE_BACKING_STORE:-/dev/sdc1}
+TARGET_IQN=${MIRROR_STORAGE_TARGET_IQN:?MIRROR_STORAGE_TARGET_IQN must be set}
+BACKING_STORE=${MIRROR_STORAGE_BACKING_STORE:?MIRROR_STORAGE_BACKING_STORE must be set}
 TARGET_LUN=${MIRROR_STORAGE_LUN:-}
 
 install -d -m 0755 "$OUT_DIR"

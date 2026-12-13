@@ -1,0 +1,210 @@
+# SJTUG host-specific storage, iSCSI, mountpoint threshold, and fleet-presence
+# Prometheus alert rules. Update or remove rules here when migrating disks or
+# retiring/replacing individual SJTUG hosts.
+groups:
+  - name: sjtug-storage-capacity
+    rules:
+      - alert: MirrorFilesystemUsageHigh
+        expr: |
+          100 * (1 - (
+            node_filesystem_avail_bytes{job=~"node_exporter_mirrors|node_exporter_g_storage",fstype!~"tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup2?",mountpoint!~"/run($|/).*|/var/lib/(docker|containers)($|/).*"}
+            /
+            node_filesystem_size_bytes{job=~"node_exporter_mirrors|node_exporter_g_storage",fstype!~"tmpfs|devtmpfs|overlay|squashfs|proc|sysfs|cgroup2?",mountpoint!~"/run($|/).*|/var/lib/(docker|containers)($|/).*"}
+          )) > 85
+          unless on(instance, device, mountpoint)
+          (
+            node_filesystem_avail_bytes{host="mirror-zhiyuan",mountpoint="/mnt/data12T"}
+            or
+            node_filesystem_avail_bytes{host="mirror-ftp",mountpoint=~"/mnt/data5|/home/ftp"}
+          )
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Filesystem usage high on {{ $labels.host }} {{ $labels.mountpoint }}"
+          description: "{{ $labels.host }} filesystem {{ $labels.mountpoint }} is above 85% used for 30 minutes."
+
+      - alert: MirrorFilesystemUsageHighZhiyuanData12T
+        expr: |
+          100 * (1 - (
+            node_filesystem_avail_bytes{job="node_exporter_mirrors",host="mirror-zhiyuan",mountpoint="/mnt/data12T"}
+            /
+            node_filesystem_size_bytes{job="node_exporter_mirrors",host="mirror-zhiyuan",mountpoint="/mnt/data12T"}
+          )) > 90
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Filesystem usage high on mirror-zhiyuan /mnt/data12T"
+          description: "mirror-zhiyuan /mnt/data12T is above 90% used for 30 minutes."
+
+      - alert: MirrorFilesystemUsageHighFtpData5
+        expr: |
+          100 * (1 - (
+            node_filesystem_avail_bytes{job="node_exporter_mirrors",host="mirror-ftp",mountpoint="/home/ftp"}
+            /
+            node_filesystem_size_bytes{job="node_exporter_mirrors",host="mirror-ftp",mountpoint="/home/ftp"}
+          )) > 93
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Filesystem usage high on mirror-ftp /home/ftp"
+          description: "mirror-ftp /home/ftp is above 93% used for 30 minutes."
+
+      - alert: MirrorZhiyuanData12TMountMissing
+        expr: absent(node_filesystem_size_bytes{job="node_exporter_mirrors",host="mirror-zhiyuan",mountpoint="/mnt/data12T",device="/dev/mapper/vg0-mirror.sjtug",fstype="xfs"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "mirror-zhiyuan /mnt/data12T LVM xfs mount is missing or replaced"
+          description: "node_exporter does not report /dev/mapper/vg0-mirror.sjtug xfs at /mnt/data12T. The LVM mount may be gone or a wrong filesystem is mounted there."
+
+  - name: mirror-iscsi-ext4
+    rules:
+      - alert: MirrorSiyuanISCSICollectorFailed
+        expr: (mirror_siyuan_iscsi_collector_success{host="mirror-siyuan"} != 1) or absent(mirror_siyuan_iscsi_collector_success{host="mirror-siyuan"})
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-siyuan iSCSI/ext4 collector failed"
+          description: "The mirror-siyuan textfile collector could not collect mirror-siyuan iSCSI/ext4 health metrics for more than 3 minutes."
+
+      - alert: MirrorSiyuanISCSICollectorStale
+        expr: time() - mirror_siyuan_iscsi_collector_timestamp_seconds > 180
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-siyuan iSCSI/ext4 collector is stale"
+          description: "The last successful mirror-siyuan iSCSI/ext4 collector run is older than 3 minutes."
+
+      - alert: MirrorSiyuanData55TMountDegraded
+        expr: mirror_siyuan_data55t_mount_ok{host="mirror-siyuan",mountpoint="/mnt/data55T"} != 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "mirror-siyuan /mnt/data55T is unmounted, read-only, or unwritable"
+          description: "/mnt/data55T failed mount, read-write, or bounded write-probe checks. Inspect 'findmnt /mnt/data55T', 'multipath -ll', and dmesg."
+
+      - alert: MirrorSiyuanData55TExt4Errors
+        expr: increase(mirror_siyuan_ext4_errors{host="mirror-siyuan",mountpoint="/mnt/data55T"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "mirror-siyuan /mnt/data55T recorded new ext4 filesystem errors"
+          description: "Kernel ext4 errors_count on /mnt/data55T increased in the last 10 minutes. Check 'dmesg -T | grep -iE ext4|jbd2' immediately."
+
+      - alert: MirrorSiyuanData55TScsiIOErrors
+        expr: increase(mirror_siyuan_scsi_io_errors{host="mirror-siyuan",mountpoint="/mnt/data55T"}[10m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-siyuan /mnt/data55T recorded new SCSI I/O errors"
+          description: "Underlying iSCSI SCSI device ioerr_cnt increased on mirror-siyuan. Inspect 'multipath -ll', open-iscsi sessions, and g-storage LIO logs."
+
+      - alert: MirrorSiyuanMultipathNoActivePaths
+        expr: |
+          mirror_siyuan_multipath_active{host="mirror-siyuan",mountpoint="/mnt/data55T"} == 1
+          and mirror_siyuan_multipath_active_paths{host="mirror-siyuan",mountpoint="/mnt/data55T"} < 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "mirror-siyuan /mnt/data55T dm-multipath has no active ready paths"
+          description: "All iSCSI paths under dm-multipath for /mnt/data55T are down (I/O may be queued by no_path_retry). Check network, open-iscsi, and g-storage LIO."
+
+      - alert: MirrorStorageTgtCollectorFailed
+        expr: (mirror_storage_tgt_collector_success{host="g-storage"} != 1) or absent(mirror_storage_tgt_collector_success{host="g-storage"})
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "g-storage iSCSI target collector failed"
+          description: "The g-storage textfile collector could not collect LIO/tgt and backing-store health metrics for more than 3 minutes."
+
+      - alert: MirrorStorageTgtCollectorStale
+        expr: time() - mirror_storage_tgt_collector_timestamp_seconds > 180
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "g-storage iSCSI target collector is stale"
+          description: "The last successful g-storage iSCSI target collector run is older than 3 minutes."
+
+      - alert: MirrorStorageTgtDegraded
+        expr: |
+          (mirror_storage_tgt_service_active != 1)
+          or (mirror_storage_tgt_target_ready != 1)
+          or (mirror_storage_tgt_lun_online != 1)
+          or (mirror_storage_tgt_lun_readonly != 0)
+          or (mirror_storage_tgt_backing_store_matches != 1)
+          or (mirror_storage_backing_block_readonly != 0)
+          or (mirror_storage_backing_fs_type_ext4 != 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "g-storage iSCSI target/backing store degraded"
+          description: "iSCSI target service (LIO/tgt), target TPG readiness, LUN online/read-write state, or backing-store state is unhealthy."
+
+      - alert: MirrorStorageTgtNoInitiators
+        expr: mirror_storage_tgt_active_connections < 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "g-storage iSCSI target has no active initiator connections"
+          description: "The expected data55T target has no active mirror-siyuan connections. Check network, LIO ACLs, and open-iscsi state."
+
+      - alert: MirrorStorageTgtExcessiveConnections
+        expr: mirror_storage_tgt_active_connections > 4
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "g-storage iSCSI target has unusually many active connections"
+          description: "The expected data55T target reports {{ $value }} active connections, which may indicate stale leaked sessions or unexpected initiators."
+
+  - name: sjtug-collector-presence
+    rules:
+      - alert: MirrorIntelCacheSizeScanMissing
+        expr: |
+          absent(mirror_intel_cache_size_scan_success{job="mirror_intel_mirrors",host="mirror-siyuan"})
+          or absent(mirror_intel_cache_size_scan_success{job="mirror_intel_mirrors",host="mirror-zhiyuan"})
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "mirror-intel cache size scan metric missing on {{ $labels.host }}"
+          description: "No mirror_intel_cache_size_scan_success series is present for {{ $labels.host }}."
+
+      - alert: MirrorRepoSizeCollectorMissing
+        expr: |
+          absent(mirror_repo_size_collector_success{job="node_exporter_mirrors",host="mirror-siyuan"})
+          or absent(mirror_repo_size_collector_success{job="node_exporter_mirrors",host="mirror-zhiyuan"})
+          or absent(mirror_repo_size_collector_success{job="node_exporter_mirrors",host="mirror-ftp"})
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "repository size collector metric missing on {{ $labels.host }}"
+          description: "No mirror_repo_size_collector_success series is present for {{ $labels.host }}."
+
+      - alert: MirrorNixStoreCollectorMissing
+        expr: |
+          absent(nix_store_size_collector_success{job="node_exporter_mirrors",host="mirror-siyuan"})
+          or absent(nix_store_size_collector_success{job="node_exporter_mirrors",host="mirror-zhiyuan"})
+          or absent(nix_store_size_collector_success{job="node_exporter_mirrors",host="mirror-ftp"})
+          or absent(nix_store_size_collector_success{job="node_exporter_g_storage",host="g-storage"})
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "/nix/store size collector metric missing on {{ $labels.host }}"
+          description: "No nix_store_size_collector_success series is present for {{ $labels.host }}."

@@ -1,0 +1,1012 @@
+diff --git a/src/stream_pipe.rs b/src/stream_pipe.rs
+index 9b70b87..28189d9 100644
+--- a/src/stream_pipe.rs
++++ b/src/stream_pipe.rs
+@@ -12,12 +12,15 @@
+ //! HTML or remote responses collected into `bytes::Bytes`), avoiding temp-file
+ //! buffering for sources that don't need disk-backed rewindability.
+ 
++use std::time::Duration;
++
+ use async_trait::async_trait;
+ use bytes::Bytes;
+ use chrono::DateTime;
+ 
+ use crate::common::{Mission, SnapshotConfig, TransferURL};
+ use crate::error::{Error, Result};
++use crate::timeout::{TryTimeoutExt, TryTimeoutFutureExt};
+ use crate::traits::{Key, Metadata, SnapshotStorage, SourceStorage};
+ use crate::utils::{hash_string, unix_time};
+ use futures_util::StreamExt;
+@@ -25,6 +28,123 @@ use slog::{debug, warn};
+ use tokio::fs::OpenOptions;
+ use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+ 
++const DOWNLOAD_SEND_TIMEOUT: Duration = Duration::from_secs(60);
++const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
++const DOWNLOAD_MAX_ATTEMPTS: usize = 4;
++const DOWNLOAD_RETRY_BASE: Duration = Duration::from_secs(1);
++
++struct TempFileGuard {
++    path: Option<String>,
++}
++
++impl TempFileGuard {
++    fn new(path: String) -> Self {
++        Self { path: Some(path) }
++    }
++
++    fn disarm(mut self) -> String {
++        self.path.take().expect("temp file guard already disarmed")
++    }
++}
++
++impl Drop for TempFileGuard {
++    fn drop(&mut self) {
++        if let Some(path) = self.path.take() {
++            let _ = std::fs::remove_file(path);
++        }
++    }
++}
++
++fn supports_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
++    headers
++        .get_all(reqwest::header::ACCEPT_RANGES)
++        .iter()
++        .filter_map(|v| v.to_str().ok())
++        .any(|v| {
++            v.split(',')
++                .any(|token| token.trim().eq_ignore_ascii_case("bytes"))
++        })
++}
++
++fn select_if_range(headers: &reqwest::header::HeaderMap) -> Option<String> {
++    if let Some(etag) = headers
++        .get(reqwest::header::ETAG)
++        .and_then(|v| v.to_str().ok())
++        .map(str::trim)
++        .filter(|v| !v.is_empty() && !v.starts_with("W/") && !v.starts_with("w/"))
++    {
++        return Some(etag.to_string());
++    }
++    headers
++        .get(reqwest::header::LAST_MODIFIED)
++        .and_then(|v| v.to_str().ok())
++        .map(str::trim)
++        .filter(|v| !v.is_empty())
++        .map(str::to_string)
++}
++
++/// Parse `Content-Range: bytes <start>-<end>/<total|*>`.
++fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
++    let trimmed = header.trim();
++    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
++        return None;
++    }
++    let rest = trimmed[6..].trim();
++    let (range_part, total_part) = rest.split_once('/')?;
++    let (start_str, end_str) = range_part.split_once('-')?;
++    let start: u64 = start_str.trim().parse().ok()?;
++    let end: u64 = end_str.trim().parse().ok()?;
++    let total = if total_part.trim() == "*" {
++        None
++    } else {
++        Some(total_part.trim().parse::<u64>().ok()?)
++    };
++    if start > end {
++        return None;
++    }
++    if let Some(t) = total
++        && end >= t
++    {
++        return None;
++    }
++    Some((start, end, total))
++}
++
++fn parse_http_last_modified(headers: &reqwest::header::HeaderMap) -> Option<u64> {
++    headers
++        .get(reqwest::header::LAST_MODIFIED)
++        .map(|x| x.as_bytes())
++        .and_then(|x| std::str::from_utf8(x).ok())
++        .and_then(|header| DateTime::parse_from_rfc2822(header).ok())
++        .map(|x| x.timestamp() as u64)
++}
++
++fn parse_content_type(headers: &reqwest::header::HeaderMap) -> Option<String> {
++    headers
++        .get(reqwest::header::CONTENT_TYPE)
++        .map(|x| x.as_bytes())
++        .and_then(|x| std::str::from_utf8(x).ok())
++        .map(|x| x.to_string())
++}
++
++fn is_retryable_download_status(status: reqwest::StatusCode) -> bool {
++    status.is_server_error()
++        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
++        || status == reqwest::StatusCode::REQUEST_TIMEOUT
++}
++
++fn is_retryable_download_error(err: &Error) -> bool {
++    match err {
++        Error::TimeoutError(_) => true,
++        Error::Reqwest(req_err) => !req_err.is_builder(),
++        _ => false,
++    }
++}
++
++fn retry_delay(base: Duration, attempt: usize) -> Duration {
++    base * (1u32 << attempt.saturating_sub(1).min(10))
++}
++
+ pub enum ByteObject {
+     LocalFile {
+         file: Option<tokio::fs::File>,
+@@ -103,6 +223,354 @@ impl<Source> ByteStreamPipe<Source> {
+             use_snapshot_last_modified,
+         }
+     }
++
++    async fn download_with_policy<Snapshot>(
++        &self,
++        snapshot: &Snapshot,
++        mission: &Mission,
++        send_timeout: Duration,
++        chunk_timeout: Duration,
++        max_attempts: usize,
++        retry_base: Duration,
++    ) -> Result<ByteStream>
++    where
++        Snapshot: Key + Metadata,
++        Source: SourceStorage<Snapshot, TransferURL>,
++    {
++        let mut transfer_url = self.source.get_object(snapshot, mission).await?;
++        let mut need_refresh_url = false;
++
++        let path = format!(
++            "{}/{}.{}.buffer",
++            self.buffer_path,
++            hash_string(&transfer_url.0),
++            unix_time()
++        );
++        let guard = TempFileGuard::new(path.clone());
++        let logger = &mission.logger;
++        let mut f = BufWriter::new(
++            OpenOptions::default()
++                .create(true)
++                .truncate(true)
++                .write(true)
++                .read(true)
++                .open(&path)
++                .await?,
++        );
++
++        let snapshot_modified_at = snapshot.last_modified();
++        let mut total_bytes: u64 = 0;
++        let mut expected_length: Option<u64> = None;
++        let mut accept_ranges = false;
++        let mut if_range: Option<String> = None;
++        let mut modified_at: Option<u64> = if self.use_snapshot_last_modified {
++            snapshot_modified_at
++        } else {
++            None
++        };
++        let mut content_type: Option<String> = None;
++
++        let max_attempts = max_attempts.max(1);
++        for attempt in 1..=max_attempts {
++            if need_refresh_url {
++                transfer_url = self.source.get_object(snapshot, mission).await?;
++                need_refresh_url = false;
++            }
++
++            let resuming = total_bytes > 0
++                && accept_ranges
++                && expected_length.is_some_and(|len| total_bytes < len);
++
++            if !resuming && total_bytes > 0 {
++                f.flush().await?;
++                f.get_mut().set_len(0).await?;
++                f.seek(std::io::SeekFrom::Start(0)).await?;
++                total_bytes = 0;
++            }
++
++            let mut req = mission.client.get(&transfer_url.0);
++            if resuming {
++                req = req.header(reqwest::header::RANGE, format!("bytes={total_bytes}-"));
++                if let Some(ref validator) = if_range {
++                    req = req.header(reqwest::header::IF_RANGE, validator);
++                }
++            }
++
++            let response = match req.send().timeout(send_timeout).await.into_result() {
++                Ok(resp) => resp,
++                Err(err) if attempt < max_attempts && is_retryable_download_error(&err) => {
++                    let delay = retry_delay(retry_base, attempt);
++                    warn!(
++                        logger,
++                        "transient request error downloading {} at {} bytes (attempt {}/{}): {:?}; retrying in {:?}",
++                        snapshot.key(),
++                        total_bytes,
++                        attempt,
++                        max_attempts,
++                        err,
++                        delay
++                    );
++                    tokio::time::sleep(delay).await;
++                    continue;
++                }
++                Err(err) => return Err(err),
++            };
++
++            let status = response.status();
++            if resuming && status == reqwest::StatusCode::PARTIAL_CONTENT {
++                let parsed_range = response
++                    .headers()
++                    .get(reqwest::header::CONTENT_RANGE)
++                    .and_then(|v| v.to_str().ok())
++                    .and_then(parse_content_range);
++                let range_valid = matches!(
++                    parsed_range,
++                    Some((start, _end, total))
++                        if start == total_bytes
++                            && (expected_length.is_none()
++                                || total.is_none()
++                                || total == expected_length)
++                );
++                if !range_valid {
++                    if attempt < max_attempts {
++                        let delay = retry_delay(retry_base, attempt);
++                        warn!(
++                            logger,
++                            "unexpected Content-Range resuming {} at {} bytes (attempt {}/{}); restarting from 0 in {:?}",
++                            snapshot.key(),
++                            total_bytes,
++                            attempt,
++                            max_attempts,
++                            delay
++                        );
++                        f.flush().await?;
++                        f.get_mut().set_len(0).await?;
++                        f.seek(std::io::SeekFrom::Start(0)).await?;
++                        total_bytes = 0;
++                        accept_ranges = false;
++                        expected_length = None;
++                        if_range = None;
++                        tokio::time::sleep(delay).await;
++                        continue;
++                    }
++                    return Err(Error::PipeError(format!(
++                        "unexpected Content-Range resuming {} at {} bytes",
++                        snapshot.key(),
++                        total_bytes
++                    )));
++                }
++                if let Some((_, _, Some(total))) = parsed_range {
++                    expected_length = expected_length.or(Some(total));
++                }
++                if content_type.is_none() {
++                    content_type = parse_content_type(response.headers());
++                }
++                if if_range.is_none() {
++                    if_range = select_if_range(response.headers());
++                }
++                if modified_at.is_none() && !self.use_snapshot_last_modified {
++                    modified_at = parse_http_last_modified(response.headers());
++                }
++                debug!(
++                    logger,
++                    "resume download: {} from {}/{:?}",
++                    transfer_url.0,
++                    total_bytes,
++                    expected_length
++                );
++            } else if status.is_success() && (!resuming || status != reqwest::StatusCode::PARTIAL_CONTENT) {
++                if total_bytes > 0 {
++                    f.flush().await?;
++                    f.get_mut().set_len(0).await?;
++                    f.seek(std::io::SeekFrom::Start(0)).await?;
++                    total_bytes = 0;
++                }
++                expected_length = response.content_length();
++                accept_ranges = supports_byte_ranges(response.headers());
++                if_range = select_if_range(response.headers());
++                content_type = parse_content_type(response.headers());
++
++                let http_modified_at = parse_http_last_modified(response.headers());
++                let resolved_modified_at = if self.use_snapshot_last_modified {
++                    snapshot_modified_at
++                } else {
++                    http_modified_at
++                };
++                let resolved_modified_at = resolved_modified_at
++                    .ok_or_else(|| Error::PipeError("no modified time".to_string()))?;
++                modified_at = Some(resolved_modified_at);
++
++                if let Some(snapshot_modified_at) = snapshot_modified_at
++                    && let Some(http_modified_at) = http_modified_at
++                    && snapshot_modified_at != http_modified_at
++                {
++                    warn!(
++                        mission.logger,
++                        "mismatch modified time: http={}, snapshot={}",
++                        http_modified_at,
++                        snapshot_modified_at
++                    );
++                }
++
++                debug!(logger, "download: {} {:?}", transfer_url.0, expected_length);
++            } else if resuming && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
++                if attempt < max_attempts {
++                    let delay = retry_delay(retry_base, attempt);
++                    warn!(
++                        logger,
++                        "HTTP 416 resuming {} at {} bytes (attempt {}/{}); restarting from 0 in {:?}",
++                        snapshot.key(),
++                        total_bytes,
++                        attempt,
++                        max_attempts,
++                        delay
++                    );
++                    f.flush().await?;
++                    f.get_mut().set_len(0).await?;
++                    f.seek(std::io::SeekFrom::Start(0)).await?;
++                    total_bytes = 0;
++                    accept_ranges = false;
++                    expected_length = None;
++                    if_range = None;
++                    tokio::time::sleep(delay).await;
++                    continue;
++                }
++                return Err(Error::HTTPError(status));
++            } else if resuming
++                && matches!(
++                    status,
++                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
++                )
++            {
++                if attempt < max_attempts {
++                    let delay = retry_delay(retry_base, attempt);
++                    warn!(
++                        logger,
++                        "HTTP {} resuming {} at {} bytes (attempt {}/{}); refreshing source URL in {:?}",
++                        status,
++                        snapshot.key(),
++                        total_bytes,
++                        attempt,
++                        max_attempts,
++                        delay
++                    );
++                    need_refresh_url = true;
++                    tokio::time::sleep(delay).await;
++                    continue;
++                }
++                return Err(Error::HTTPError(status));
++            } else if is_retryable_download_status(status) && attempt < max_attempts {
++                let delay = retry_delay(retry_base, attempt);
++                warn!(
++                    logger,
++                    "transient HTTP {} downloading {} at {} bytes (attempt {}/{}); retrying in {:?}",
++                    status,
++                    snapshot.key(),
++                    total_bytes,
++                    attempt,
++                    max_attempts,
++                    delay
++                );
++                tokio::time::sleep(delay).await;
++                continue;
++            } else {
++                return Err(Error::HTTPError(status));
++            }
++
++            let mut stream = response.bytes_stream();
++            let mut stream_err: Option<Error> = None;
++            loop {
++                match tokio::time::timeout(chunk_timeout, stream.next()).await {
++                    Ok(Some(Ok(content))) => {
++                        f.write_all(&content).await?;
++                        total_bytes += content.len() as u64;
++                    }
++                    Ok(Some(Err(err))) => {
++                        stream_err = Some(Error::Reqwest(err));
++                        break;
++                    }
++                    Ok(None) => break,
++                    Err(_) => {
++                        stream_err = Some(Error::TimeoutError(()));
++                        break;
++                    }
++                }
++            }
++            f.flush().await?;
++
++            if let Some(err) = stream_err {
++                if attempt < max_attempts && is_retryable_download_error(&err) {
++                    let delay = retry_delay(retry_base, attempt);
++                    warn!(
++                        logger,
++                        "transient body error downloading {} at {}/{:?} bytes (attempt {}/{}): {:?}; retrying in {:?}",
++                        snapshot.key(),
++                        total_bytes,
++                        expected_length,
++                        attempt,
++                        max_attempts,
++                        err,
++                        delay
++                    );
++                    tokio::time::sleep(delay).await;
++                    continue;
++                }
++                return Err(err);
++            }
++
++            if let Some(expected) = expected_length
++                && total_bytes != expected
++            {
++                if attempt < max_attempts {
++                    let delay = retry_delay(retry_base, attempt);
++                    warn!(
++                        logger,
++                        "content length mismatch downloading {} ({}/{}) (attempt {}/{}); retrying in {:?}",
++                        snapshot.key(),
++                        total_bytes,
++                        expected,
++                        attempt,
++                        max_attempts,
++                        delay
++                    );
++                    if total_bytes > expected {
++                        f.get_mut().set_len(0).await?;
++                        f.seek(std::io::SeekFrom::Start(0)).await?;
++                        total_bytes = 0;
++                        accept_ranges = false;
++                        expected_length = None;
++                        if_range = None;
++                    }
++                    tokio::time::sleep(delay).await;
++                    continue;
++                }
++                return Err(Error::PipeError(format!(
++                    "content length mismatch: {}/{}",
++                    total_bytes, expected
++                )));
++            }
++
++            let modified_at =
++                modified_at.ok_or_else(|| Error::PipeError("no modified time".to_string()))?;
++
++            let mut f = f.into_inner();
++            f.seek(std::io::SeekFrom::Start(0)).await?;
++            let final_path = guard.disarm();
++
++            // TODO: check snapshot http modified_at consistency
++            return Ok(ByteStream {
++                object: ByteObject::LocalFile {
++                    file: Some(f),
++                    path: Some(final_path.into()),
++                },
++                length: total_bytes,
++                modified_at,
++                content_type,
++            });
++        }
++
++        unreachable!("download retry loop always returns on final attempt")
++    }
+ }
+ 
+ #[async_trait]
+@@ -147,102 +615,432 @@ where
+     Source: SourceStorage<Snapshot, TransferURL>,
+ {
+     async fn get_object(&self, snapshot: &Snapshot, mission: &Mission) -> Result<ByteStream> {
+-        let transfer_url = self.source.get_object(snapshot, mission).await?;
++        self.download_with_policy(
++            snapshot,
++            mission,
++            DOWNLOAD_SEND_TIMEOUT,
++            DOWNLOAD_CHUNK_TIMEOUT,
++            DOWNLOAD_MAX_ATTEMPTS,
++            DOWNLOAD_RETRY_BASE,
++        )
++        .await
++    }
++}
+ 
+-        let path = format!(
+-            "{}/{}.{}.buffer",
+-            self.buffer_path,
+-            hash_string(&transfer_url.0),
+-            unix_time()
+-        );
+-        let logger = &mission.logger;
+-        let mut f = BufWriter::new(
+-            OpenOptions::default()
+-                .create(true)
+-                .truncate(true)
+-                .write(true)
+-                .read(true)
+-                .open(&path)
+-                .await?,
+-        );
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::common::SnapshotPath;
++    use indicatif::ProgressBar;
++    use slog::{Discard, Logger, o};
++    use std::sync::{
++        Arc,
++        atomic::{AtomicUsize, Ordering},
++    };
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    use tokio::net::TcpListener;
++
++    struct StaticUrlSource {
++        urls: Vec<String>,
++        calls: Arc<AtomicUsize>,
++    }
+ 
+-        let response = mission.client.get(&transfer_url.0).send().await?;
+-        let status = response.status();
+-        if !status.is_success() {
+-            return Err(Error::HTTPError(status));
++    #[async_trait]
++    impl SourceStorage<SnapshotPath, TransferURL> for StaticUrlSource {
++        async fn get_object(
++            &self,
++            _snapshot: &SnapshotPath,
++            _mission: &Mission,
++        ) -> Result<TransferURL> {
++            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
++            let url = &self.urls[idx.min(self.urls.len() - 1)];
++            Ok(TransferURL(url.clone()))
+         }
++    }
+ 
+-        let mut total_bytes: u64 = 0;
+-        let content_length = response.content_length();
+-        let snapshot_modified_at = snapshot.last_modified();
+-        let http_modified_at = response
+-            .headers()
+-            .get(reqwest::header::LAST_MODIFIED)
+-            .map(|x| x.as_bytes())
+-            .and_then(|x| std::str::from_utf8(x).ok())
+-            .and_then(|header| DateTime::parse_from_rfc2822(header).ok())
+-            .map(|x| x.timestamp() as u64);
+-
+-        let modified_at = if self.use_snapshot_last_modified {
+-            snapshot_modified_at
+-        } else {
+-            http_modified_at
+-        };
++    fn test_mission() -> Mission {
++        Mission {
++            progress: ProgressBar::hidden(),
++            client: reqwest::Client::builder().no_proxy().build().unwrap(),
++            logger: Logger::root(Discard, o!()),
++        }
++    }
+ 
+-        let modified_at =
+-            modified_at.ok_or_else(|| Error::PipeError("no modified time".to_string()))?;
++    fn make_temp_dir(label: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!(
++            "mirror-clone-stream-pipe-{}-{}-{}",
++            label,
++            std::process::id(),
++            rand::random::<u64>()
++        ));
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
+ 
+-        if let Some(snapshot_modified_at) = snapshot_modified_at
+-            && let Some(http_modified_at) = http_modified_at
+-            && snapshot_modified_at != http_modified_at
++    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
++        let mut req = Vec::new();
++        let mut buf = [0u8; 1024];
++        while !req.ends_with(b"\r\n\r\n") {
++            let n = socket.read(&mut buf).await.unwrap();
++            assert!(n > 0);
++            req.extend_from_slice(&buf[..n]);
++        }
++        String::from_utf8(req).unwrap()
++    }
++
++    async fn read_stream_bytes(mut stream: ByteStream) -> Vec<u8> {
++        let mut out = Vec::new();
++        if let ByteObject::LocalFile {
++            file: Some(ref mut f),
++            ..
++        } = stream.object
+         {
+-            warn!(
+-                mission.logger,
+-                "mismatch modified time: http={}, snapshot={}",
+-                http_modified_at,
+-                snapshot_modified_at
+-            );
++            f.read_to_end(&mut out).await.unwrap();
++        } else {
++            panic!("expected ByteObject::LocalFile");
+         }
++        out
++    }
++
++    #[test]
++    fn parses_valid_and_rejects_invalid_content_range() {
++        assert_eq!(
++            parse_content_range("bytes 10-19/20"),
++            Some((10, 19, Some(20)))
++        );
++        assert_eq!(parse_content_range("BYTES 0-0/*"), Some((0, 0, None)));
++        assert_eq!(parse_content_range("bytes 10-9/20"), None);
++        assert_eq!(parse_content_range("bytes 10-20/20"), None);
++        assert_eq!(parse_content_range("items 0-5/10"), None);
++    }
+ 
+-        let content_type = response
+-            .headers()
+-            .get(reqwest::header::CONTENT_TYPE)
+-            .map(|x| x.as_bytes())
+-            .and_then(|x| std::str::from_utf8(x).ok())
+-            .map(|x| x.to_string());
++    #[tokio::test]
++    async fn resumes_truncated_download_with_range_and_if_range() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let full_body = b"0123456789abcdefghij";
+ 
+-        debug!(logger, "download: {} {:?}", transfer_url.0, content_length);
++        let server = tokio::spawn(async move {
++            // Attempt 1: advertise Accept-Ranges + strong ETag, send first 10 bytes, then drop TCP.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req1 = read_http_request(&mut socket).await.to_ascii_lowercase();
++            assert!(!req1.contains("\r\nrange:"));
++            let hdr1 = format!(
++                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"abc123\"\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n",
++                full_body.len()
++            );
++            socket.write_all(hdr1.as_bytes()).await.unwrap();
++            socket.write_all(&full_body[..10]).await.unwrap();
++            drop(socket);
+ 
+-        let mut stream = response.bytes_stream();
+-        while let Some(content) = stream.next().await {
+-            let content = content?;
+-            f.write_all(&content).await?;
+-            total_bytes += content.len() as u64;
+-        }
++            // Attempt 2: expect Range: bytes=10- + If-Range: "abc123", respond 206 with tail.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req2 = read_http_request(&mut socket).await;
++            let req2_lower = req2.to_ascii_lowercase();
++            assert!(
++                req2_lower.contains("\r\nrange: bytes=10-\r\n"),
++                "expected Range header in: {req2}"
++            );
++            assert!(
++                req2_lower.contains("\r\nif-range: \"abc123\"\r\n"),
++                "expected If-Range header in: {req2}"
++            );
++            let tail = &full_body[10..];
++            let hdr2 = format!(
++                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                full_body.len() - 1,
++                full_body.len(),
++                tail.len()
++            );
++            socket.write_all(hdr2.as_bytes()).await.unwrap();
++            socket.write_all(tail).await.unwrap();
++        });
++
++        let dir = make_temp_dir("resume");
++        let calls = Arc::new(AtomicUsize::new(0));
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/delta/0")],
++                calls: Arc::clone(&calls),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
+ 
+-        if let Some(content_length) = content_length
+-            && total_bytes != content_length
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("deltas/aa/0".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(10),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, full_body.len() as u64);
++        assert_eq!(read_stream_bytes(stream).await, full_body);
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn returns_404_when_range_resume_segment_vanishes_and_cleans_temp_file() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let requests = Arc::new(AtomicUsize::new(0));
++        let server_reqs = Arc::clone(&requests);
++
++        let server = tokio::spawn(async move {
++            // Attempt 1: send first 10 of 20 bytes then drop (mirrors Fastly 20 MiB segment abort).
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            server_reqs.fetch_add(1, Ordering::SeqCst);
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n0123456789",
++                )
++                .await
++                .unwrap();
++            drop(socket);
++
++            // Attempt 2: Range request for missing second segment returns 404.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req2 = read_http_request(&mut socket).await.to_ascii_lowercase();
++            server_reqs.fetch_add(1, Ordering::SeqCst);
++            assert!(req2.contains("\r\nrange: bytes=10-\r\n"));
++            socket
++                .write_all(
++                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++        });
++
++        let dir = make_temp_dir("vanished-404");
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/delta/0")],
++                calls: Arc::new(AtomicUsize::new(0)),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let err = match pipe
++            .download_with_policy(
++                &SnapshotPath::new("deltas/aa/0".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(10),
++            )
++            .await
+         {
+-            return Err(Error::PipeError(format!(
+-                "content length mismatch: {}/{}",
+-                total_bytes, content_length
+-            )));
+-        }
++            Ok(_) => panic!("expected 404 error when resumed segment vanished"),
++            Err(err) => err,
++        };
++        assert!(matches!(err, Error::HTTPError(reqwest::StatusCode::NOT_FOUND)));
++        assert_eq!(requests.load(Ordering::SeqCst), 2);
++        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
+ 
+-        f.flush().await?;
+-        let mut f = f.into_inner();
++    #[tokio::test]
++    async fn restarts_from_zero_when_if_range_returns_200() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let new_body = b"fresh-object-version";
+ 
+-        f.seek(std::io::SeekFrom::Start(0)).await?;
++        let server = tokio::spawn(async move {
++            // Attempt 1: send partial old body then drop.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\nold-prefix",
++                )
++                .await
++                .unwrap();
++            drop(socket);
+ 
+-        // TODO: check snapshot http modified_at consistency
+-        Ok(ByteStream {
+-            object: ByteObject::LocalFile {
+-                file: Some(f),
+-                path: Some(path.into()),
++            // Attempt 2: ETag mismatch -> server responds 200 OK with full new body.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req2 = read_http_request(&mut socket).await.to_ascii_lowercase();
++            assert!(req2.contains("\r\nrange: bytes=10-\r\n"));
++            let hdr2 = format!(
++                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v2\"\r\nLast-Modified: Thu, 03 Dec 2026 07:00:00 GMT\r\nConnection: close\r\n\r\n",
++                new_body.len()
++            );
++            socket.write_all(hdr2.as_bytes()).await.unwrap();
++            socket.write_all(new_body).await.unwrap();
++        });
++
++        let dir = make_temp_dir("restart-200");
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/obj")],
++                calls: Arc::new(AtomicUsize::new(0)),
+             },
+-            length: total_bytes,
+-            modified_at,
+-            content_type,
+-        })
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("obj".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(10),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, new_body.len() as u64);
++        assert_eq!(read_stream_bytes(stream).await, new_body);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn retries_after_503_and_chunk_timeout() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            // Attempt 1: 503 Service Unavailable
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++
++            // Attempt 2: stall mid-body past chunk_timeout
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            tokio::spawn(async move {
++                let _ = socket
++                    .write_all(
++                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n1234",
++                    )
++                    .await;
++                tokio::time::sleep(Duration::from_millis(400)).await;
++            });
++
++            // Attempt 3: succeeds cleanly
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n0123456789",
++                )
++                .await
++                .unwrap();
++        });
++
++        let dir = make_temp_dir("timeout-503");
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/obj")],
++                calls: Arc::new(AtomicUsize::new(0)),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("obj".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_millis(80),
++                4,
++                Duration::from_millis(10),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, 10);
++        assert_eq!(read_stream_bytes(stream).await, b"0123456789");
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn refreshes_source_url_when_resumed_request_gets_403() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            // Attempt 1 on /signed-v1: partial body then drop.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req1 = read_http_request(&mut socket).await;
++            assert!(req1.starts_with("GET /signed-v1 "));
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n01234",
++                )
++                .await
++                .unwrap();
++            drop(socket);
++
++            // Attempt 2 on /signed-v1: expired signature returns 403.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req2 = read_http_request(&mut socket).await;
++            assert!(req2.starts_with("GET /signed-v1 "));
++            socket
++                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
++                .await
++                .unwrap();
++
++            // Attempt 3 on /signed-v2 (refreshed URL): resumes with Range: bytes=5- and succeeds.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req3 = read_http_request(&mut socket).await;
++            assert!(req3.starts_with("GET /signed-v2 "));
++            assert!(req3.to_ascii_lowercase().contains("\r\nrange: bytes=5-\r\n"));
++            socket
++                .write_all(
++                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n56789",
++                )
++                .await
++                .unwrap();
++        });
++
++        let dir = make_temp_dir("refresh-403");
++        let calls = Arc::new(AtomicUsize::new(0));
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![
++                    format!("http://{addr}/signed-v1"),
++                    format!("http://{addr}/signed-v2"),
++                ],
++                calls: Arc::clone(&calls),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("bottle.tar.gz".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(10),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, 10);
++        assert_eq!(read_stream_bytes(stream).await, b"0123456789");
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
+     }
+ }

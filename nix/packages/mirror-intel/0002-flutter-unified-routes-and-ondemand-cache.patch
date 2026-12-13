@@ -1,0 +1,728 @@
+diff --git a/src/browse.rs b/src/browse.rs
+index ac2212c..10cc1c4 100644
+--- a/src/browse.rs
++++ b/src/browse.rs
+@@ -42,13 +42,45 @@ fn generate_url(key: &str, last_modified: &str, size: i64, prefix: &str) -> Stri
+ //     next.run(req).await
+ // }
+ 
++/// Map route aliases onto their backing S3 prefix for directory listing.
++pub(crate) fn normalize_browse_path(path: &str) -> Cow<'_, str> {
++    const ALIASES: &[(&str, &str)] = &[
++        ("flutter/flutter_infra_release", "flutter_infra"),
++        ("flutter/flutter_infra", "flutter_infra"),
++        ("flutter_infra_release", "flutter_infra"),
++        ("flutter/download.flutter.io", "download.flutter.io"),
++        ("flutter/dart-archive", "dart-archive"),
++    ];
++
++    for &(prefix, target) in ALIASES {
++        if path == prefix {
++            return Cow::Borrowed(target);
++        }
++        if let Some(rest) = path.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
++            return Cow::Owned(format!("{target}/{rest}"));
++        }
++    }
++
++    Cow::Borrowed(path)
++}
++
+ /// Directory index page for a given path.
+ pub async fn list(
+     path: IntelPath,
+     config: web::Data<Config>,
+     intel_mission: web::Data<IntelMission>,
+ ) -> Result<IntelResponse> {
+-    let path_slash = format!("{}/", path);
++    list_for_path(&path, &config, &intel_mission).await
++}
++
++/// Directory index page for a raw path (normalized to its S3 prefix).
++pub(crate) async fn list_for_path(
++    raw_path: &str,
++    config: &Config,
++    intel_mission: &IntelMission,
++) -> Result<IntelResponse> {
++    let normalized = normalize_browse_path(raw_path);
++    let path_slash = format!("{}/", normalized);
+     let real_endpoint = format!(
+         "{}/{}/{}",
+         config.s3.website_endpoint, config.s3.bucket, path_slash
+diff --git a/src/common.rs b/src/common.rs
+index 1f9b2cf..275141f 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -296,6 +296,12 @@ pub struct Endpoints {
+     pub sjtug_internal: String,
+     pub flutter_infra: String,
+     pub flutter_infra_release: String,
++    /// Upstream endpoint for `download.flutter.io` Android Maven artifacts.
++    #[serde(default = "default_download_flutter_io_endpoint")]
++    pub download_flutter_io: String,
++    /// Upstream endpoint for `dart-archive` Dart SDK releases.
++    #[serde(default = "default_dart_archive_endpoint")]
++    pub dart_archive: String,
+     pub github_release: String,
+     pub nix_channels_store: String,
+     pub pypi_simple: String,
+@@ -317,6 +323,14 @@ fn default_omniflake_endpoint() -> String {
+     "https://codeload.github.com".to_string()
+ }
+ 
++fn default_download_flutter_io_endpoint() -> String {
++    "https://storage.flutter-io.cn/download.flutter.io".to_string()
++}
++
++fn default_dart_archive_endpoint() -> String {
++    "https://storage.flutter-io.cn/dart-archive".to_string()
++}
++
+ fn default_s3_region() -> String {
+     "default".to_string()
+ }
+@@ -586,6 +600,8 @@ mod tests {
+                     flutter_infra: "https://storage.flutter-io.cn/flutter_infra".into(),
+                     flutter_infra_release: "https://storage.flutter-io.cn/flutter_infra_release"
+                         .into(),
++                    download_flutter_io: "https://storage.flutter-io.cn/download.flutter.io".into(),
++                    dart_archive: "https://storage.flutter-io.cn/dart-archive".into(),
+                     github_release: "https://github.com".into(),
+                     nix_channels_store: "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
+                         .into(),
+diff --git a/src/flutter.rs b/src/flutter.rs
+new file mode 100644
+index 0000000..4223502
+--- /dev/null
++++ b/src/flutter.rs
+@@ -0,0 +1,575 @@
++//! Unified `/flutter/*` routes and on-demand S3 caching for `download.flutter.io`
++//! and `dart-archive`.
++//!
++//! Serves:
++//! - `/flutter/` — landing page linking all Flutter sub-endpoints and MirrorZ Help.
++//! - `/flutter/flutter_infra/{path:.+}` and `/flutter/flutter_infra_release/{path:.+}`
++//!   (plus legacy `/flutter_infra/{path:.+}` and `/flutter_infra_release/{path:.+}`) —
++//!   backed by S3 prefix `flutter_infra`, with trailing-slash directory requests
++//!   delegated to `browse::list_for_path` so SDK download directories work without
++//!   requiring `?mirror_intel_list`.
++//! - `/flutter/download.flutter.io/{path:.+}` and legacy `/download.flutter.io/{path:.+}` —
++//!   on-demand S3 caching for immutable `io/flutter/...` Maven artifacts under S3
++//!   prefix `download.flutter.io` (mutable metadata and non-Flutter probes redirect).
++//! - `/flutter/dart-archive/{path:.+}` — on-demand S3 caching for immutable
++//!   versioned Dart SDK releases under S3 prefix `dart-archive` (`latest/` redirects).
++
++use actix_web::http::{Method, Uri, header};
++use actix_web::{HttpRequest, HttpResponse, Route, guard, web};
++
++use crate::browse;
++use crate::common::{Config, Endpoints, IntelMission, IntelResponse};
++use crate::error::Result;
++use crate::intel_path::IntelPath;
++use crate::repos::{
++    RouteAction, SimpleRequest, classify_with, flutter_allow, simple_intel, simple_intel_response,
++};
++
++const MAVEN_IMMUTABLE_EXTS: &[&str] = &[
++    ".jar", ".pom", ".aar", ".module", ".zip", ".sha1", ".sha256", ".sha512", ".md5", ".asc",
++];
++
++pub fn configure_routes(config: &mut web::ServiceConfig) {
++    config
++        .route(
++            "/flutter/",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(flutter_index),
++        )
++        .route(
++            "/flutter/flutter_infra",
++            slash_redirect("/flutter/flutter_infra/"),
++        )
++        .route(
++            "/flutter/flutter_infra_release",
++            slash_redirect("/flutter/flutter_infra_release/"),
++        )
++        .route(
++            "/flutter/download.flutter.io",
++            slash_redirect("/flutter/download.flutter.io/"),
++        )
++        .route(
++            "/flutter/dart-archive",
++            slash_redirect("/flutter/dart-archive/"),
++        )
++        .route("/flutter/flutter_infra/", flutter_infra_root())
++        .route("/flutter/flutter_infra_release/", flutter_infra_root())
++        .route("/flutter_infra_release/", flutter_infra_root())
++        .route(
++            "/flutter/flutter_infra/{path:.+}",
++            flutter_infra_intel(|c| &c.flutter_infra),
++        )
++        .route(
++            "/flutter/flutter_infra_release/{path:.+}",
++            flutter_infra_intel(|c| &c.flutter_infra_release),
++        )
++        .route(
++            "/flutter_infra/{path:.+}",
++            flutter_infra_intel(|c| &c.flutter_infra),
++        )
++        .route(
++            "/flutter_infra_release/{path:.+}",
++            flutter_infra_intel(|c| &c.flutter_infra_release),
++        )
++        .route(
++            "/flutter/download.flutter.io/{path:.+}",
++            simple_intel(
++                |c| &c.download_flutter_io,
++                "download.flutter.io",
++                classify_with(download_flutter_io_allow),
++            ),
++        )
++        .route(
++            "/download.flutter.io/{path:.+}",
++            simple_intel(
++                |c| &c.download_flutter_io,
++                "download.flutter.io",
++                classify_with(download_flutter_io_allow),
++            ),
++        )
++        .route(
++            "/flutter/dart-archive/{path:.+}",
++            simple_intel(
++                |c| &c.dart_archive,
++                "dart-archive",
++                classify_with(dart_archive_allow),
++            ),
++        );
++}
++
++fn slash_redirect(target: &'static str) -> Route {
++    web::route()
++        .guard(guard::Any(guard::Get()).or(guard::Head()))
++        .to(move || async move {
++            HttpResponse::MovedPermanently()
++                .insert_header((header::LOCATION, target))
++                .finish()
++        })
++}
++
++fn flutter_infra_root() -> Route {
++    web::route()
++        .guard(guard::Any(guard::Get()).or(guard::Head()))
++        .to(
++            |config: web::Data<Config>, intel_mission: web::Data<IntelMission>| async move {
++                browse::list_for_path("flutter_infra", &config, &intel_mission).await
++            },
++        )
++}
++
++fn flutter_infra_intel(
++    origin_injection: impl Fn(&Endpoints) -> &str + Clone + Send + Sync + 'static,
++) -> Route {
++    let handler = move |path: IntelPath,
++                        method: Method,
++                        uri: Uri,
++                        intel_mission: web::Data<IntelMission>,
++                        config: web::Data<Config>| {
++        let origin_injection = origin_injection.clone();
++        async move {
++            let path = path.to_string();
++            if uri.query().is_none() && uri.path().ends_with('/') {
++                let s3_dir = if path.is_empty() {
++                    "flutter_infra".to_string()
++                } else {
++                    format!("flutter_infra/{path}")
++                };
++                return browse::list_for_path(&s3_dir, &config, &intel_mission).await;
++            }
++            let origin = origin_injection(&config.endpoints).to_string();
++            let action = if flutter_allow(&config, &path) {
++                RouteAction::Cache
++            } else {
++                RouteAction::Redirect
++            };
++            simple_intel_response(
++                SimpleRequest {
++                    route: "flutter_infra",
++                    origin,
++                    path,
++                    action,
++                    method,
++                    uri,
++                },
++                intel_mission,
++                config,
++            )
++            .await
++        }
++    };
++    web::route()
++        .guard(guard::Any(guard::Get()).or(guard::Head()))
++        .to(handler)
++}
++
++async fn flutter_index(req: HttpRequest, config: web::Data<Config>) -> HttpResponse {
++    let base_url = config.base_url.trim_end_matches('/');
++    let body = format!(
++        "<!doctype html>\n\
++         <meta charset=\"utf-8\">\n\
++         <title>SJTUG Flutter Mirror</title>\n\
++         <h1>SJTUG Flutter Mirror</h1>\n\
++         <p>Set <code>export FLUTTER_STORAGE_BASE_URL=\"{base_url}/flutter\"</code>. \
++         See <a href=\"https://help.mirrors.cernet.edu.cn/flutter/?mirror=SJTUG-Siyuan\">MirrorZ Flutter Help</a> for details.</p>\n\
++         <ul>\n\
++         <li><a href=\"/flutter/flutter_infra_release/\">flutter_infra_release/</a> (<a href=\"/flutter/flutter_infra_release/releases/stable/\">releases/stable/</a>)</li>\n\
++         <li><a href=\"/flutter/flutter_infra/\">flutter_infra/</a> (legacy alias)</li>\n\
++         <li><a href=\"/flutter/download.flutter.io/?mirror_intel_list\">download.flutter.io/</a> (Android Maven artifacts, cached on demand)</li>\n\
++         <li><a href=\"/flutter/dart-archive/?mirror_intel_list\">dart-archive/</a> (Dart SDK releases, cached on demand)</li>\n\
++         </ul>\n"
++    );
++    if req.method() == Method::HEAD {
++        HttpResponse::Ok()
++            .content_type("text/html; charset=utf-8")
++            .insert_header((header::CONTENT_LENGTH, body.len()))
++            .finish()
++    } else {
++        HttpResponse::Ok()
++            .content_type("text/html; charset=utf-8")
++            .body(body)
++    }
++}
++
++/// Allow caching immutable Flutter Android Maven artifacts under `io/flutter/`.
++///
++/// Mutable Maven metadata (`maven-metadata.xml*`), `-SNAPSHOT` versions,
++/// experimental artifacts, and non-Flutter Maven probes (e.g. `androidx/*`,
++/// `com/*`) are redirected to upstream without polluting S3 or prefetch cache.
++pub fn download_flutter_io_allow(_config: &Config, path: &str) -> bool {
++    if !path.starts_with("io/flutter/")
++        || path.starts_with("io/flutter/experimental/")
++        || path.ends_with('/')
++    {
++        return false;
++    }
++
++    let segments: Vec<&str> = path.split('/').collect();
++    // Minimum layout: io/flutter/<artifact>/<version>/<filename>
++    if segments.len() < 5 {
++        return false;
++    }
++
++    let filename = segments[segments.len() - 1];
++    if filename.is_empty() || filename.starts_with("maven-metadata.xml") {
++        return false;
++    }
++
++    if segments[2..segments.len() - 1]
++        .iter()
++        .any(|seg| seg.is_empty() || *seg == "latest" || seg.ends_with("-SNAPSHOT"))
++    {
++        return false;
++    }
++
++    MAVEN_IMMUTABLE_EXTS
++        .iter()
++        .any(|ext| filename.ends_with(ext))
++}
++
++/// Allow caching immutable versioned Dart SDK release artifacts under
++/// `channels/{stable,beta,dev}/release/<version>/...` (excluding `latest/`).
++pub fn dart_archive_allow(_config: &Config, path: &str) -> bool {
++    if path.ends_with('/') {
++        return false;
++    }
++    let segments: Vec<&str> = path.split('/').collect();
++    // Layout: channels/<channel>/release/<version>/<file...>
++    if segments.len() < 5 || segments[0] != "channels" || segments[2] != "release" {
++        return false;
++    }
++    if !matches!(segments[1], "stable" | "beta" | "dev") {
++        return false;
++    }
++    let version = segments[3];
++    if version.is_empty() || version == "latest" {
++        return false;
++    }
++    !segments[4..]
++        .iter()
++        .any(|seg| seg.is_empty() || *seg == "latest")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use actix_web::{App, http::StatusCode, test as actix_test};
++    use httpmock::prelude::*;
++    use std::sync::Arc;
++    use tokio::sync::mpsc::{Receiver, channel};
++
++    use crate::browse::normalize_browse_path;
++    use crate::common::{EndpointOverride, Metrics, S3Config, S3Health, Task};
++    use crate::s3_cache::PrefetchCache;
++
++    fn make_mission(config: &Config) -> (IntelMission, Receiver<Task>) {
++        let (tx, rx) = channel(16);
++        let client = reqwest::Client::new();
++        (
++            IntelMission {
++                tx: Some(tx),
++                client: client.clone(),
++                prefetch_client: client,
++                metrics: Arc::new(Metrics::default()),
++                s3_health: S3Health::healthy(),
++                s3_client: Arc::new(crate::storage::get_anonymous_s3_client(&config.s3)),
++                prefetch_cache: Arc::new(PrefetchCache::new(std::time::Duration::from_secs(60))),
++            },
++            rx,
++        )
++    }
++
++    #[test]
++    fn download_flutter_io_classifier() {
++        let cfg = Config::default();
++        assert!(download_flutter_io_allow(
++            &cfg,
++            "io/flutter/flutter_embedding_release/1.0.0-e672b006cb34c921db85b8e2f482ed3144a4574b/flutter_embedding_release-1.0.0-e672b006cb34c921db85b8e2f482ed3144a4574b.pom"
++        ));
++        assert!(download_flutter_io_allow(
++            &cfg,
++            "io/flutter/arm64_v8a_release/1.0.0-e672b006cb34c921db85b8e2f482ed3144a4574b/arm64_v8a_release-1.0.0-e672b006cb34c921db85b8e2f482ed3144a4574b.jar.sha1"
++        ));
++        assert!(download_flutter_io_allow(
++            &cfg,
++            "io/flutter/x86_64_debug/1.0.0-abc/x86_64_debug-1.0.0-abc.module"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "io/flutter/arm64_v8a_release/maven-metadata.xml"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "io/flutter/arm64_v8a_release/1.0.0-abc/maven-metadata.xml.sha1"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "io/flutter/arm64_v8a_release/1.0.0-SNAPSHOT/arm64_v8a_release-1.0.0-SNAPSHOT.jar"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "io/flutter/experimental/foo/1.0.0/foo-1.0.0.jar"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "androidx/core/core/1.13.1/core-1.13.1.pom"
++        ));
++        assert!(!download_flutter_io_allow(
++            &cfg,
++            "com/google/guava/guava/33.0.0/guava-33.0.0.jar"
++        ));
++    }
++
++    #[test]
++    fn dart_archive_classifier() {
++        let cfg = Config::default();
++        assert!(dart_archive_allow(
++            &cfg,
++            "channels/stable/release/3.10.0/sdk/dartsdk-linux-x64-release.zip"
++        ));
++        assert!(dart_archive_allow(
++            &cfg,
++            "channels/stable/release/3.10.0/VERSION"
++        ));
++        assert!(dart_archive_allow(
++            &cfg,
++            "channels/beta/release/3.11.0-100.1.beta/sdk/dartsdk-macos-arm64-release.zip.sha256sum"
++        ));
++        assert!(!dart_archive_allow(
++            &cfg,
++            "channels/stable/release/latest/VERSION"
++        ));
++        assert!(!dart_archive_allow(
++            &cfg,
++            "channels/stable/release/latest/sdk/dartsdk-linux-x64-release.zip"
++        ));
++        assert!(!dart_archive_allow(
++            &cfg,
++            "channels/main/release/3.10.0/VERSION"
++        ));
++        assert!(!dart_archive_allow(
++            &cfg,
++            "channels/stable/release/3.10.0/"
++        ));
++    }
++
++    #[test]
++    fn browse_path_normalization() {
++        assert_eq!(
++            normalize_browse_path("flutter/flutter_infra_release/releases/stable"),
++            "flutter_infra/releases/stable"
++        );
++        assert_eq!(
++            normalize_browse_path("flutter/flutter_infra"),
++            "flutter_infra"
++        );
++        assert_eq!(
++            normalize_browse_path("flutter_infra_release/releases/stable"),
++            "flutter_infra/releases/stable"
++        );
++        assert_eq!(
++            normalize_browse_path("flutter/download.flutter.io/io/flutter"),
++            "download.flutter.io/io/flutter"
++        );
++        assert_eq!(
++            normalize_browse_path("flutter/dart-archive/channels/stable"),
++            "dart-archive/channels/stable"
++        );
++        assert_eq!(normalize_browse_path("anaconda/pkgs"), "anaconda/pkgs");
++    }
++
++    #[actix_web::test]
++    async fn unified_flutter_routes_and_ondemand_caching() {
++        let s3_mock = MockServer::start();
++        let origin_mock = MockServer::start();
++
++        // Cached Flutter SDK tarball in S3 under `flutter_infra/`
++        let sdk_rel = "releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz";
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/bucket/flutter_infra/{sdk_rel}"));
++            then.status(200);
++        });
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::GET)
++                .path(format!("/bucket/flutter_infra/{sdk_rel}"));
++            then.status(200).body("sdk-payload");
++        });
++
++        // Directory listing HTML in S3 under `flutter_infra/releases/stable/mirror_clone_list.html`
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::GET)
++                .path("/bucket/flutter_infra/releases/stable/mirror_clone_list.html");
++            then.status(200).body("<html>listing</html>");
++        });
++
++        // download.flutter.io S3 miss -> upstream HEAD hit -> 302 + enqueue cache task
++        let maven_rel = "io/flutter/arm64_v8a_release/1.0.0-abc/arm64_v8a_release-1.0.0-abc.jar";
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/bucket/download.flutter.io/{maven_rel}"));
++            then.status(404);
++        });
++        origin_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/gcs/download.flutter.io/{maven_rel}"));
++            then.status(200);
++        });
++
++        // dart-archive S3 miss -> upstream HEAD hit -> 302 + enqueue cache task
++        let dart_rel = "channels/stable/release/3.10.0/sdk/dartsdk-linux-x64-release.zip";
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/bucket/dart-archive/{dart_rel}"));
++            then.status(404);
++        });
++        origin_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/gcs/dart-archive/{dart_rel}"));
++            then.status(200);
++        });
++
++        let cn_base = format!("{}/cn", origin_mock.base_url());
++        let gcs_base = format!("{}/gcs", origin_mock.base_url());
++
++        let config = Config {
++            base_url: "https://mirror.sjtu.edu.cn".into(),
++            direct_stream_size_kb: 0,
++            s3: S3Config {
++                bucket: "bucket".into(),
++                endpoint: s3_mock.base_url(),
++                website_endpoint: s3_mock.base_url(),
++                ..Default::default()
++            },
++            endpoints: Endpoints {
++                flutter_infra: format!("{cn_base}/flutter_infra_release"),
++                flutter_infra_release: format!("{cn_base}/flutter_infra_release"),
++                download_flutter_io: format!("{cn_base}/download.flutter.io"),
++                dart_archive: format!("{cn_base}/dart-archive"),
++                overrides: vec![EndpointOverride {
++                    name: "flutter".into(),
++                    pattern: format!("{cn_base}/"),
++                    replace: format!("{gcs_base}/"),
++                }],
++                ..Default::default()
++            },
++            ..Default::default()
++        };
++
++        let (mission, mut rx) = make_mission(&config);
++        let app = actix_test::init_service(
++            App::new()
++                .app_data(web::Data::new(config.clone()))
++                .app_data(web::Data::new(mission))
++                .route(
++                    "/{path:.*}",
++                    web::get()
++                        .guard(guard::fn_guard(|ctx| {
++                            ctx.head().uri.query() == Some("mirror_intel_list")
++                        }))
++                        .to(browse::list),
++                )
++                .configure(configure_routes),
++        )
++        .await;
++
++        // 1. /flutter/ landing page
++        let req = actix_test::TestRequest::get().uri("/flutter/").to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::OK);
++
++        // 2. Direct /flutter/flutter_infra_release/... hits S3 `flutter_infra/` in a single 301
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/flutter/flutter_infra_release/{sdk_rel}"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!("{}/bucket/flutter_infra/{sdk_rel}", s3_mock.base_url())
++        );
++
++        // 3. Legacy /flutter_infra_release/... also hits S3 `flutter_infra/` directly
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/flutter_infra_release/{sdk_rel}"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!("{}/bucket/flutter_infra/{sdk_rel}", s3_mock.base_url())
++        );
++
++        // 4. releases_linux.json redirects straight to upstream CN endpoint
++        let req = actix_test::TestRequest::get()
++            .uri("/flutter/flutter_infra_release/releases/releases_linux.json")
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!("{cn_base}/flutter_infra_release/releases/releases_linux.json")
++        );
++
++        // 5. Trailing-slash directory listing works with and without `?mirror_intel_list`
++        for uri in [
++            "/flutter/flutter_infra_release/releases/stable/",
++            "/flutter/flutter_infra_release/releases/stable/?mirror_intel_list",
++        ] {
++            let req = actix_test::TestRequest::get().uri(uri).to_request();
++            let resp = actix_test::call_service(&app, req).await;
++            assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY, "uri={uri}");
++            assert_eq!(
++                resp.headers().get(header::LOCATION).unwrap(),
++                &format!(
++                    "{}/bucket/flutter_infra/releases/stable/mirror_clone_list.html",
++                    s3_mock.base_url()
++                )
++            );
++        }
++
++        // 6. /flutter/download.flutter.io/... caches on demand (302 to CN + enqueues Task)
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/flutter/download.flutter.io/{maven_rel}"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::FOUND);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!("{cn_base}/download.flutter.io/{maven_rel}")
++        );
++        let task = rx.try_recv().expect("expected cached task to be enqueued");
++        assert_eq!(task.storage, "download.flutter.io");
++        assert_eq!(task.path, maven_rel);
++
++        // 7. Mutable maven-metadata.xml redirects without enqueueing
++        let req = actix_test::TestRequest::get()
++            .uri("/flutter/download.flutter.io/io/flutter/arm64_v8a_release/maven-metadata.xml")
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
++        assert!(rx.try_recv().is_err());
++
++        // 8. /flutter/dart-archive/... caches versioned releases on demand
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/flutter/dart-archive/{dart_rel}"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::FOUND);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!("{cn_base}/dart-archive/{dart_rel}")
++        );
++        let task = rx.try_recv().expect("expected cached task to be enqueued");
++        assert_eq!(task.storage, "dart-archive");
++        assert_eq!(task.path, dart_rel);
++
++        // 9. /flutter/dart-archive/.../latest/VERSION redirects without caching
++        let req = actix_test::TestRequest::get()
++            .uri("/flutter/dart-archive/channels/stable/release/latest/VERSION")
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
++        assert!(rx.try_recv().is_err());
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 1721981..bfe63ae 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -29,6 +29,7 @@ mod browse;
+ mod cache_metrics;
+ mod common;
+ mod error;
++mod flutter;
+ mod intel_path;
+ mod omniflake;
+ mod pypi_index;
+diff --git a/src/repos.rs b/src/repos.rs
+index d431d45..2411089 100644
+--- a/src/repos.rs
++++ b/src/repos.rs
+@@ -11,6 +11,7 @@ use regex::Regex;
+ use tokio::io::{AsyncReadExt, AsyncSeekExt};
+ 
+ use crate::error::Result;
++use crate::flutter;
+ use crate::intel_path::IntelPath;
+ use crate::omniflake;
+ use crate::pypi_index;
+@@ -503,22 +504,6 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
+                 classify_with(sjtug_internal_allow),
+             ),
+         )
+-        .route(
+-            "/flutter_infra/{path:.+}",
+-            simple_intel(
+-                |c| &c.flutter_infra,
+-                "flutter_infra",
+-                classify_with(flutter_allow),
+-            ),
+-        )
+-        .route(
+-            "/flutter_infra_release/{path:.+}",
+-            simple_intel(
+-                |c| &c.flutter_infra_release,
+-                "flutter_infra_release",
+-                classify_with(flutter_allow),
+-            ),
+-        )
+         .route(
+             "/github-release/{path:.+}",
+             simple_intel(
+@@ -566,6 +551,7 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
+             "/nix-channels/store/{path:.+}",
+             nix_intel(|c| &c.nix_channels_store, "nix-channels/store"),
+         );
++    flutter::configure_routes(config);
+     omniflake::configure_routes(config);
+ }
+ 

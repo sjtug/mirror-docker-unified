@@ -3,7 +3,7 @@
 # Uses systemd socket activation (`--web.systemd-socket` with `FreeBind=true`)
 # bound strictly to loopback (`127.0.0.1:9100`) and the deterministic local
 # Podman bridge gateway IP (`172.31.0.1:9100` on mirror hosts for Caddy
-# `/monitor/node_exporter`, `10.89.20.1:9100` on g-storage for Prometheus),
+# `/monitor/node_exporter`, `10.89.20.1:9100` on a monitoring host for Prometheus),
 # never exposing `:9100` on wildcard addresses.
 {
   config,
@@ -13,31 +13,6 @@
 }:
 let
   cfg = config.services.nodeExporter;
-
-  isMirrorHost = config.mirror.enable or false;
-  isGStorage = config.monitor.gStorage.enable or false;
-
-  defaultTextfileDir =
-    if isMirrorHost then
-      config.mirror.collectors.textfileDir
-    else if isGStorage then
-      config.monitor.gStorage.textfileCollectorDir
-    else
-      "/var/lib/node_exporter/textfile_collector";
-
-  defaultListenAddresses =
-    if isMirrorHost then
-      [
-        "127.0.0.1:9100"
-        "172.31.0.1:9100"
-      ]
-    else if isGStorage then
-      [
-        "127.0.0.1:9100"
-        "10.89.20.1:9100"
-      ]
-    else
-      [ "127.0.0.1:9100" ];
 in
 {
   options.services.nodeExporter = {
@@ -54,21 +29,22 @@ in
       description = "Prometheus node_exporter package.";
     };
 
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 9100;
+      description = "TCP port bound by node_exporter.socket.";
+    };
+
     textfileDir = lib.mkOption {
       type = lib.types.str;
-      default = defaultTextfileDir;
-      defaultText = lib.literalExpression ''
-        config.mirror.collectors.textfileDir on mirror hosts, config.monitor.gStorage.textfileCollectorDir on g-storage
-      '';
+      default = "/var/lib/node_exporter/textfile_collector";
       description = "Host directory where node_exporter reads textfile collector .prom files.";
     };
 
     listenAddresses = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = defaultListenAddresses;
-      defaultText = lib.literalExpression ''
-        [ "127.0.0.1:9100" "172.31.0.1:9100" ] on mirror hosts, [ "127.0.0.1:9100" "10.89.20.1:9100" ] on g-storage
-      '';
+      default = [ "127.0.0.1:${toString cfg.port}" ];
+      defaultText = lib.literalExpression ''[ "127.0.0.1:''${toString config.services.nodeExporter.port}" ]'';
       description = "TCP listen addresses bound by node_exporter.socket (using FreeBind=true).";
     };
 

@@ -1,0 +1,109 @@
+// Shared fleet templates for Sisyphus v0.1.0 (KDL v2.0.0).
+//
+// Loaded ahead of each host catalog via `-c /etc/sisyphus/templates.kdl -c /etc/sisyphus/config.kdl`.
+// See `sisyphus/README.md` for how to extend existing templates (`extends`), declare `param`s,
+// or define host-local templates inside `hosts/mirror-<host>/config.kdl`.
+// Host-specific runtime settings (log-level, scheduler, metrics, api, executor) live in
+// Nix-generated `/etc/sisyphus/runtime.kdl`.
+//
+// Host-specific storage/proxy endpoints (MIRROR_S3_API, MIRROR_S3_REGION="jCloud S3",
+// MIRROR_S3_BUCKET, MIRROR_RSYNC_PG, MIRROR_RSYNC_TMP_PATH, MIRROR_HTTP_PROXY,
+// MIRROR_SOCKS_PROXY, MIRROR_RSYNC_PROXY, MIRROR_DOMAIN) are injected into worker
+// containers by the NixOS / system-manager `mirror-host` module.
+
+defaults {
+    sync max-attempts=5 retry-interval="1min"
+}
+
+// 1. Standard local rsync mirror (Siyuan / Zhiyuan / FTP)
+template "rsync" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync" \
+         interval="{interval}" source="{source}" path="/srv/mirror/{name}" timeout="6h"
+}
+
+// 2. S3 rsync-fetcher + rsync-gateway
+template "rsync-s3" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync-fetcher" \
+         interval="{interval}" source="{source}" timeout="4h" {
+        env keep=1 partial=2
+    }
+    serve rsync-gateway
+}
+
+// 3. S3 mirror-clone + mirror-intel (global mirror-clone flags & subcommand via `append-args`)
+template "clone-s3" {
+    param "interval"
+    param "prefix" default="{name}"
+    sync script="/opt/mirror-workers/bin/mirror-clone" interval="{interval}" timeout="4h" {
+        args "--workers" "4" "--target-type" "s3" "--s3-prefix" "{prefix}" \
+             "--s3-buffer-path" "/var/cache" "--print-plan" "100"
+    }
+    serve mirror-intel
+}
+
+// 4. Bare git mirror + git smart-HTTP
+template "git" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/git-mirror" \
+         interval="{interval}" source="{source}" path="/srv/mirror/{name}" timeout="2h"
+    serve git
+}
+
+template "lean-git" extends="git" {
+    sync path="/srv/mirror/{name}.git"
+}
+
+// 5. Working-tree git mirror (Zhiyuan brew / qemu)
+template "git-worktree" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/git-worktree" \
+         interval="{interval}" source="{source}" path="/srv/mirror/{name}" timeout="2h"
+    serve git
+}
+
+// 6. GitHub release mirror + mirror-intel listing redirect
+template "github-release" {
+    param "upstream"
+    param "interval" default="1d"
+    param "retain" default=5
+    sync script="/opt/mirror-workers/bin/github-release" \
+         interval="{interval}" source="https://github.com/{upstream}" timeout="4h" {
+        args "--retain" "{retain}"
+    }
+    serve redir-force target="/github-release/{upstream}/releases/download/?mirror_intel_list"
+}
+
+// 7. External HTTP redirects (incl. FTP redirects)
+template "redir" {
+    param "target"
+    sync external
+    serve redir target="{target}"
+}
+
+template "ftp-redir" extends="redir" {
+    param "target" default="{{scheme}}://ftp.sjtu.edu.cn/{name}"
+}
+
+// 8. External mirror-intel & static umbrella directories
+template "mirror-intel" {
+    sync external
+    serve mirror-intel
+}
+
+template "static" {
+    sync external
+    serve default path="/srv/mirror/{name}"
+}
+
+// 9. MirrorZ metadata publisher (site-level, not served via Caddy repo route)
+template "mirrorz" {
+    sync script="/opt/mirror-workers/bin/mirrorz" \
+         interval="5min" max-attempts=2 retry-interval="15s" timeout="5min"
+    serve ignore unified="disable"
+}

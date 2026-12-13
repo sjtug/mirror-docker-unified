@@ -1,0 +1,729 @@
+diff --git a/src/checksum_pipe.rs b/src/checksum_pipe.rs
+index c5719a9..e255a87 100644
+--- a/src/checksum_pipe.rs
++++ b/src/checksum_pipe.rs
+@@ -77,6 +77,10 @@ where
+         self.source.allow_missing_on_get(key)
+     }
+ 
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        self.source.max_skipped_checksum_mismatches()
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/dart.rs b/src/dart.rs
+index 4627e78..97977e0 100644
+--- a/src/dart.rs
++++ b/src/dart.rs
+@@ -478,6 +478,12 @@ pub struct Dart {
+         help = "Force a full crawl even if --state-file has a fresh watermark"
+     )]
+     pub force_full: bool,
++    #[structopt(
++        long,
++        default_value = "5",
++        help = "Maximum number of confirmed upstream archive_sha256 mismatches to skip without failing the sync (0 fails on any mismatch)"
++    )]
++    pub max_checksum_mismatch_skips: usize,
+     #[structopt(skip)]
+     partial_snapshot: Arc<AtomicBool>,
+     #[structopt(skip)]
+@@ -889,6 +895,14 @@ impl SnapshotStorage<SnapshotMeta> for Dart {
+         self.delete_prefixes.lock().unwrap().clone()
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        key.starts_with("packages/")
++    }
++
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        self.max_checksum_mismatch_skips
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         if dry_run {
+             return Ok(());
+@@ -1195,6 +1209,7 @@ mod tests {
+             incremental_overlap_secs: 3600,
+             max_incremental_pages: 10,
+             force_full: false,
++            max_checksum_mismatch_skips: 0,
+             partial_snapshot: Arc::new(AtomicBool::new(false)),
+             pending_state: Arc::new(Mutex::new(None)),
+             pending_compact: Arc::new(Mutex::new(None)),
+@@ -1320,6 +1335,7 @@ mod tests {
+             incremental_overlap_secs: 3600,
+             max_incremental_pages: 10,
+             force_full: false,
++            max_checksum_mismatch_skips: 0,
+             partial_snapshot: Arc::new(AtomicBool::new(false)),
+             pending_state: Arc::new(Mutex::new(None)),
+             pending_compact: Arc::new(Mutex::new(None)),
+@@ -1467,6 +1483,7 @@ mod tests {
+             incremental_overlap_secs: 3600,
+             max_incremental_pages: 1, // page 1 still has recent_ts >= cutoff and next_url != None -> overflow!
+             force_full: false,
++            max_checksum_mismatch_skips: 0,
+             partial_snapshot: Arc::new(AtomicBool::new(false)),
+             pending_state: Arc::new(Mutex::new(None)),
+             pending_compact: Arc::new(Mutex::new(None)),
+@@ -1586,6 +1603,7 @@ mod tests {
+             incremental_overlap_secs: 3600,
+             max_incremental_pages: 10,
+             force_full: false,
++            max_checksum_mismatch_skips: 0,
+             partial_snapshot: Arc::new(AtomicBool::new(false)),
+             pending_state: Arc::new(Mutex::new(None)),
+             pending_compact: Arc::new(Mutex::new(None)),
+@@ -1778,6 +1796,7 @@ mod tests {
+             incremental_overlap_secs: 3600,
+             max_incremental_pages: 10,
+             force_full: false,
++            max_checksum_mismatch_skips: 0,
+             partial_snapshot: Arc::new(AtomicBool::new(false)),
+             pending_state: Arc::new(Mutex::new(None)),
+             pending_compact: Arc::new(Mutex::new(None)),
+@@ -1851,4 +1870,174 @@ mod tests {
+         assert!(!is_safe_compact_diff(&prev, &massive_drop));
+         assert!(!is_safe_compact_diff(&prev, &BTreeSet::new()));
+     }
++
++    #[tokio::test]
++    async fn confirmed_upstream_checksum_mismatch_is_skipped_and_advances_state() {
++        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
++
++        let now = Utc::now();
++        let recent_ts = (now - chrono::Duration::minutes(5)).to_rfc3339();
++        let saved_watermark = (now - chrono::Duration::hours(2)).timestamp();
++
++        let good_tar = b"good-package-archive-bytes";
++        let good_sha = sha256_hex(good_tar);
++        let expected_race_sha = sha256_hex(b"race-canary-A");
++
++        let compact_json = serde_json::json!({
++            "packages": ["good_pkg", "race_canary_pkg"],
++            "nextUrl": null
++        })
++        .to_string();
++
++        let mut routes = HashMap::new();
++        routes.insert(
++            "/api/packages?compact=1".to_string(),
++            (200, gzip_bytes(compact_json.as_bytes()), Some("gzip".into())),
++        );
++        routes.insert(
++            "/api/packages".to_string(),
++            (
++                200,
++                serde_json::json!({
++                    "packages": [{"name": "good_pkg"}, {"name": "race_canary_pkg"}],
++                    "next_url": null
++                })
++                .to_string()
++                .into_bytes(),
++                None,
++            ),
++        );
++        routes.insert(
++            "/api/packages/good_pkg".to_string(),
++            (
++                200,
++                serde_json::json!({
++                    "name": "good_pkg",
++                    "versions": [{
++                        "version": "1.0.0",
++                        "archive_url": "https://pub.dev/api/archives/good_pkg-1.0.0.tar.gz",
++                        "archive_sha256": good_sha,
++                        "published": recent_ts
++                    }]
++                })
++                .to_string()
++                .into_bytes(),
++                None,
++            ),
++        );
++        routes.insert(
++            "/api/packages/race_canary_pkg".to_string(),
++            (
++                200,
++                serde_json::json!({
++                    "name": "race_canary_pkg",
++                    "versions": [{
++                        "version": "0.0.1",
++                        "archive_url": "https://pub.dev/api/archives/race_canary_pkg-0.0.1.tar.gz",
++                        "archive_sha256": expected_race_sha,
++                        "published": recent_ts
++                    }]
++                })
++                .to_string()
++                .into_bytes(),
++                None,
++            ),
++        );
++        routes.insert(
++            "/api/archives/good_pkg-1.0.0.tar.gz".to_string(),
++            (200, good_tar.to_vec(), None),
++        );
++        routes.insert(
++            "/api/archives/race_canary_pkg-0.0.1.tar.gz".to_string(),
++            (200, b"race-canary-B".to_vec(), None),
++        );
++
++        let (base_url, hits) = spawn_mock_pub_server(routes).await;
++
++        let root = make_temp_dir("race-skip");
++        let base_dir = root.join("mirror");
++        let buf_dir = root.join("buffer");
++        std::fs::create_dir_all(&base_dir).unwrap();
++        std::fs::create_dir_all(&buf_dir).unwrap();
++
++        let state_path = buf_dir.join("state.json");
++        save_state_atomic(
++            &state_path,
++            &DartSyncState {
++                version: STATE_VERSION,
++                last_sync_unix: saved_watermark,
++                last_full_sync_unix: saved_watermark,
++            },
++        )
++        .unwrap();
++
++        let dart = Dart {
++            base: base_url.clone(),
++            api_base: base_url,
++            debug: false,
++            state_file: Some(state_path.to_string_lossy().into_owned()),
++            compact_cache_file: None,
++            full_sync_interval_days: 30,
++            incremental_overlap_secs: 3600,
++            max_incremental_pages: 10,
++            force_full: false,
++            max_checksum_mismatch_skips: 5,
++            partial_snapshot: Arc::new(AtomicBool::new(false)),
++            pending_state: Arc::new(Mutex::new(None)),
++            pending_compact: Arc::new(Mutex::new(None)),
++            delete_prefixes: Arc::new(Mutex::new(Vec::new())),
++        };
++
++        let source = ChecksumPipe::new(ByteStreamPipe::new(
++            dart,
++            buf_dir.to_string_lossy().into_owned(),
++            false,
++        ));
++        let target = FileBackend::new(base_dir.to_string_lossy().into_owned());
++        let transfer = SimpleDiffTransfer::new(
++            source,
++            target,
++            SimpleDiffTransferConfig {
++                progress: false,
++                concurrent_transfer: 2,
++                no_delete: false,
++                dry_run: false,
++                snapshot_config: SnapshotConfig {
++                    concurrent_resolve: 4,
++                },
++                print_plan: 10,
++                force_all: false,
++            },
++        );
++
++        transfer.transfer().await.unwrap();
++
++        assert_eq!(
++            std::fs::read(base_dir.join("packages/good_pkg/versions/1.0.0.tar.gz")).unwrap(),
++            good_tar
++        );
++        assert!(
++            !base_dir
++                .join("packages/race_canary_pkg/versions/0.0.1.tar.gz")
++                .exists(),
++            "mismatched archive must never be written to mirror target"
++        );
++        let race_hits = hits
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|p| p.as_str() == "/api/archives/race_canary_pkg-0.0.1.tar.gz")
++            .count();
++        assert_eq!(
++            race_hits, 2,
++            "mismatched archive should be re-fetched once to confirm deterministic upstream discrepancy"
++        );
++
++        let state_after: DartSyncState =
++            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
++        assert!(state_after.last_sync_unix > saved_watermark);
++        assert!(buf_dir.join("compact.json").exists());
++
++        let _ = std::fs::remove_dir_all(&root);
++    }
+ }
+diff --git a/src/index_pipe.rs b/src/index_pipe.rs
+index 5be5eaf..189231e 100644
+--- a/src/index_pipe.rs
++++ b/src/index_pipe.rs
+@@ -253,6 +253,10 @@ where
+         self.source.allow_missing_on_get(key)
+     }
+ 
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        self.source.max_skipped_checksum_mismatches()
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+@@ -291,6 +295,10 @@ where
+         self.source.allow_missing_on_get(key)
+     }
+ 
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        self.source.max_skipped_checksum_mismatches()
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/simple_diff_transfer.rs b/src/simple_diff_transfer.rs
+index 7a19625..795e772 100644
+--- a/src/simple_diff_transfer.rs
++++ b/src/simple_diff_transfer.rs
+@@ -38,6 +38,12 @@ enum PlanType {
+     Delete,
+ }
+ 
++enum TransferOutcome {
++    Done,
++    SkippedChecksumMismatch,
++    Failed,
++}
++
+ #[derive(Debug, Copy, Clone)]
+ pub struct SimpleDiffTransferConfig {
+     pub progress: bool,
+@@ -325,6 +331,7 @@ where
+ 
+         let source = Arc::new(self.source);
+         let target = Arc::new(self.target);
++        let max_checksum_skips = source.max_skipped_checksum_mismatches();
+ 
+         progress.set_length(updates.len() as u64);
+         progress.set_position(0);
+@@ -354,7 +361,67 @@ where
+                                         snapshot.key(),
+                                         status
+                                     );
+-                                    return Ok(());
++                                    return TransferOutcome::Done;
++                                }
++                                Err(Error::ChecksumError {
++                                    method,
++                                    expected,
++                                    got,
++                                }) if max_checksum_skips > 0 => {
++                                    warn!(
++                                        target_mission.logger,
++                                        "checksum mismatch for {} ({}: expected {}, got {}); re-fetching once to verify upstream discrepancy",
++                                        snapshot.key(),
++                                        method,
++                                        expected,
++                                        got
++                                    );
++                                    match source.get_object(&snapshot, &source_mission).await {
++                                        Ok(retry_object) => retry_object,
++                                        Err(Error::ChecksumError {
++                                            method: retry_method,
++                                            expected: retry_expected,
++                                            got: retry_got,
++                                        }) if retry_method == method
++                                            && retry_expected == expected
++                                            && retry_got == got =>
++                                        {
++                                            warn!(
++                                                target_mission.logger,
++                                                "confirmed deterministic upstream checksum mismatch for {} ({}: expected {}, got {}); skipping without writing",
++                                                snapshot.key(),
++                                                retry_method,
++                                                retry_expected,
++                                                retry_got
++                                            );
++                                            return TransferOutcome::SkippedChecksumMismatch;
++                                        }
++                                        Err(Error::HTTPError(status))
++                                            if matches!(
++                                                status,
++                                                reqwest::StatusCode::NOT_FOUND
++                                                    | reqwest::StatusCode::GONE
++                                            ) && source.allow_missing_on_get(snapshot.key()) =>
++                                        {
++                                            warn!(
++                                                target_mission.logger,
++                                                "skipping vanished upstream object {} ({}) on checksum re-fetch",
++                                                snapshot.key(),
++                                                status
++                                            );
++                                            return TransferOutcome::Done;
++                                        }
++                                        Err(retry_err) => {
++                                            warn!(
++                                                target_mission.logger,
++                                                "checksum mismatch retry failed for {} (initial got {}, retry err {:?})",
++                                                snapshot.key(),
++                                                got,
++                                                retry_err
++                                            );
++                                            return TransferOutcome::Failed;
++                                        }
++                                    }
+                                 }
+                                 Err(err) => {
+                                     warn!(
+@@ -363,7 +430,7 @@ where
+                                         snapshot.key(),
+                                         err
+                                     );
+-                                    return Err(err);
++                                    return TransferOutcome::Failed;
+                                 }
+                             };
+                         if let Err(err) = target
+@@ -376,7 +443,7 @@ where
+                                 snapshot.key(),
+                                 err
+                             );
+-                            return Err(err);
++                            return TransferOutcome::Failed;
+                         }
+                     }
+                     PlanType::Delete => {
+@@ -392,12 +459,12 @@ where
+                                 snapshot.key(),
+                                 err
+                             );
+-                            return Err(err);
++                            return TransferOutcome::Failed;
+                         }
+                     }
+                 }
+ 
+-                Ok(())
++                TransferOutcome::Done
+             }
+         };
+ 
+@@ -409,14 +476,38 @@ where
+         )
+         .buffer_unordered(self.config.concurrent_transfer);
+         let mut failed_updates = 0;
++        let mut skipped_checksum_mismatches = 0;
+ 
+-        while let Some(result) = results.next().await {
+-            if result.is_err() {
+-                failed_updates += 1;
++        while let Some(outcome) = results.next().await {
++            match outcome {
++                TransferOutcome::Done => {}
++                TransferOutcome::SkippedChecksumMismatch => {
++                    skipped_checksum_mismatches += 1;
++                }
++                TransferOutcome::Failed => {
++                    failed_updates += 1;
++                }
+             }
+             progress.inc(1);
+         }
+ 
++        if skipped_checksum_mismatches > max_checksum_skips {
++            warn!(
++                logger,
++                "{} confirmed checksum mismatch(es) exceeded skip limit ({}); failing transfer and skipping deletion",
++                skipped_checksum_mismatches,
++                max_checksum_skips
++            );
++            failed_updates += skipped_checksum_mismatches;
++        } else if skipped_checksum_mismatches > 0 {
++            warn!(
++                logger,
++                "skipped {} object(s) with confirmed upstream checksum mismatch (limit {})",
++                skipped_checksum_mismatches,
++                max_checksum_skips
++            );
++        }
++
+         if failed_updates > 0 {
+             warn!(
+                 logger,
+@@ -444,8 +535,8 @@ where
+             .buffer_unordered(self.config.concurrent_transfer);
+             let mut failed_deletions = 0;
+ 
+-            while let Some(result) = results.next().await {
+-                if result.is_err() {
++            while let Some(outcome) = results.next().await {
++                if matches!(outcome, TransferOutcome::Failed) {
+                     failed_deletions += 1;
+                 }
+                 progress.inc(1);
+@@ -835,4 +926,220 @@ mod tests {
+             })
+         ));
+     }
++
++    struct ChecksumTestSource {
++        keys: Vec<String>,
++        responses: Arc<Mutex<std::collections::HashMap<String, Vec<std::result::Result<(), String>>>>>,
++        max_skips: usize,
++        completed: Arc<Mutex<Vec<bool>>>,
++        get_calls: Arc<Mutex<std::collections::HashMap<String, usize>>>,
++    }
++
++    #[async_trait]
++    impl SnapshotStorage<SnapshotPath> for ChecksumTestSource {
++        async fn snapshot(
++            &mut self,
++            _mission: Mission,
++            _config: &SnapshotConfig,
++        ) -> Result<Vec<SnapshotPath>> {
++            Ok(self.keys.iter().cloned().map(SnapshotPath::new).collect())
++        }
++
++        fn max_skipped_checksum_mismatches(&self) -> usize {
++            self.max_skips
++        }
++
++        async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
++            self.completed.lock().unwrap().push(dry_run);
++            Ok(())
++        }
++
++        fn info(&self) -> String {
++            "checksum test source".to_string()
++        }
++    }
++
++    #[async_trait]
++    impl SourceStorage<SnapshotPath, ()> for ChecksumTestSource {
++        async fn get_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<()> {
++            let key = snapshot.key().to_string();
++            let mut calls = self.get_calls.lock().unwrap();
++            let call_idx = *calls.get(&key).unwrap_or(&0);
++            calls.insert(key.clone(), call_idx + 1);
++            drop(calls);
++
++            let map = self.responses.lock().unwrap();
++            let seq = map.get(&key).expect("missing test response sequence");
++            match &seq[call_idx.min(seq.len() - 1)] {
++                Ok(()) => Ok(()),
++                Err(got) => Err(Error::ChecksumError {
++                    method: "sha256".to_string(),
++                    expected: "expected_sha".to_string(),
++                    got: got.clone(),
++                }),
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn checksum_mismatch_recheck_policy() {
++        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
++
++        let make_cfg = || SimpleDiffTransferConfig {
++            progress: false,
++            concurrent_transfer: 2,
++            no_delete: false,
++            dry_run: false,
++            snapshot_config: SnapshotConfig {
++                concurrent_resolve: 1,
++            },
++            print_plan: 0,
++            force_all: false,
++        };
++
++        // 1. Deterministic mismatch within cap + transient mismatch recovering on retry.
++        let mut responses = std::collections::HashMap::new();
++        responses.insert("ok".to_string(), vec![Ok(())]);
++        responses.insert(
++            "transient".to_string(),
++            vec![Err("glitch".to_string()), Ok(())],
++        );
++        responses.insert(
++            "upstream_bad".to_string(),
++            vec![Err("bad_fixed".to_string()), Err("bad_fixed".to_string())],
++        );
++        let put = Arc::new(Mutex::new(vec![]));
++        let deleted = Arc::new(Mutex::new(vec![]));
++        let completed = Arc::new(Mutex::new(vec![]));
++        let get_calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
++        let transfer = SimpleDiffTransfer::new(
++            ChecksumTestSource {
++                keys: vec![
++                    "ok".to_string(),
++                    "transient".to_string(),
++                    "upstream_bad".to_string(),
++                ],
++                responses: Arc::new(Mutex::new(responses)),
++                max_skips: 1,
++                completed: completed.clone(),
++                get_calls: get_calls.clone(),
++            },
++            ScopedTarget {
++                existing: vec!["obsolete".to_string()],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: put.clone(),
++                deleted: deleted.clone(),
++            },
++            make_cfg(),
++        );
++        transfer.transfer().await.unwrap();
++        let mut written = put.lock().unwrap().clone();
++        written.sort();
++        assert_eq!(written, vec!["ok".to_string(), "transient".to_string()]);
++        assert_eq!(*deleted.lock().unwrap(), vec!["obsolete".to_string()]);
++        assert_eq!(*completed.lock().unwrap(), vec![false]);
++        assert_eq!(get_calls.lock().unwrap().get("upstream_bad"), Some(&2));
++        assert_eq!(get_calls.lock().unwrap().get("transient"), Some(&2));
++
++        // 2. Non-deterministic mismatch (different got digest on re-fetch) must fail.
++        let mut responses = std::collections::HashMap::new();
++        responses.insert(
++            "flaky".to_string(),
++            vec![Err("bad_1".to_string()), Err("bad_2".to_string())],
++        );
++        let deleted = Arc::new(Mutex::new(vec![]));
++        let completed = Arc::new(Mutex::new(vec![]));
++        let transfer = SimpleDiffTransfer::new(
++            ChecksumTestSource {
++                keys: vec!["flaky".to_string()],
++                responses: Arc::new(Mutex::new(responses)),
++                max_skips: 5,
++                completed: completed.clone(),
++                get_calls: Arc::new(Mutex::new(std::collections::HashMap::new())),
++            },
++            ScopedTarget {
++                existing: vec!["obsolete".to_string()],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: Arc::new(Mutex::new(vec![])),
++                deleted: deleted.clone(),
++            },
++            make_cfg(),
++        );
++        assert!(matches!(
++            transfer.transfer().await,
++            Err(Error::TransferError {
++                operation: "update",
++                failed: 1,
++                attempted: 1,
++            })
++        ));
++        assert!(deleted.lock().unwrap().is_empty());
++        assert!(completed.lock().unwrap().is_empty());
++
++        // 3. Confirmed mismatches exceeding cap must fail and skip deletions.
++        let mut responses = std::collections::HashMap::new();
++        responses.insert(
++            "bad_a".to_string(),
++            vec![Err("hash_a".to_string()), Err("hash_a".to_string())],
++        );
++        responses.insert(
++            "bad_b".to_string(),
++            vec![Err("hash_b".to_string()), Err("hash_b".to_string())],
++        );
++        let deleted = Arc::new(Mutex::new(vec![]));
++        let completed = Arc::new(Mutex::new(vec![]));
++        let transfer = SimpleDiffTransfer::new(
++            ChecksumTestSource {
++                keys: vec!["bad_a".to_string(), "bad_b".to_string()],
++                responses: Arc::new(Mutex::new(responses)),
++                max_skips: 1,
++                completed: completed.clone(),
++                get_calls: Arc::new(Mutex::new(std::collections::HashMap::new())),
++            },
++            ScopedTarget {
++                existing: vec!["obsolete".to_string()],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: Arc::new(Mutex::new(vec![])),
++                deleted: deleted.clone(),
++            },
++            make_cfg(),
++        );
++        assert!(matches!(
++            transfer.transfer().await,
++            Err(Error::TransferError {
++                operation: "update",
++                failed: 2,
++                attempted: 2,
++            })
++        ));
++        assert!(deleted.lock().unwrap().is_empty());
++        assert!(completed.lock().unwrap().is_empty());
++
++        // 4. Cap 0 fails immediately without re-fetching.
++        let mut responses = std::collections::HashMap::new();
++        responses.insert("strict".to_string(), vec![Err("hash_s".to_string())]);
++        let get_calls = Arc::new(Mutex::new(std::collections::HashMap::new()));
++        let transfer = SimpleDiffTransfer::new(
++            ChecksumTestSource {
++                keys: vec!["strict".to_string()],
++                responses: Arc::new(Mutex::new(responses)),
++                max_skips: 0,
++                completed: Arc::new(Mutex::new(vec![])),
++                get_calls: get_calls.clone(),
++            },
++            ScopedTarget {
++                existing: vec![],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: Arc::new(Mutex::new(vec![])),
++                deleted: Arc::new(Mutex::new(vec![])),
++            },
++            make_cfg(),
++        );
++        assert!(transfer.transfer().await.is_err());
++        assert_eq!(get_calls.lock().unwrap().get("strict"), Some(&1));
++    }
+ }
+diff --git a/src/stream_pipe.rs b/src/stream_pipe.rs
+index 4bd594b..9256518 100644
+--- a/src/stream_pipe.rs
++++ b/src/stream_pipe.rs
+@@ -599,6 +599,10 @@ where
+         self.source.allow_missing_on_get(key)
+     }
+ 
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        self.source.max_skipped_checksum_mismatches()
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/traits.rs b/src/traits.rs
+index 79ee2e8..614d2b9 100644
+--- a/src/traits.rs
++++ b/src/traits.rs
+@@ -51,6 +51,20 @@ pub trait SnapshotStorage<SnapshotItem>: Send + Sync + 'static {
+         false
+     }
+ 
++    /// Maximum number of deterministically confirmed upstream checksum
++    /// mismatches (`Error::ChecksumError`) that may be skipped without failing
++    /// the transfer.
++    ///
++    /// Returning `0` (the default) treats every checksum mismatch as fatal.
++    /// Returning `> 0` permits `SimpleDiffTransfer` to re-fetch a mismatched
++    /// object once; if the re-fetch reproduces the exact same mismatched digest
++    /// (confirming an upstream metadata/archive discrepancy rather than
++    /// transient corruption), the object is skipped (never written to the
++    /// target) as long as the run stays within this budget.
++    fn max_skipped_checksum_mismatches(&self) -> usize {
++        0
++    }
++
+     /// Invoked after all planned updates (and deletions, if enabled) complete
+     /// with zero errors.
+     async fn on_transfer_complete(&self, _dry_run: bool) -> Result<()> {

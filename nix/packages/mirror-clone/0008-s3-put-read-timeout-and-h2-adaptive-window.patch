@@ -1,0 +1,183 @@
+diff --git a/src/s3.rs b/src/s3.rs
+index 357433d..9aca759 100644
+--- a/src/s3.rs
++++ b/src/s3.rs
+@@ -26,7 +26,7 @@ use crate::traits::{Key, SnapshotStorage, TargetStorage};
+ use async_trait::async_trait;
+ use aws_sdk_s3::{
+     Client as S3Client,
+-    config::{Region, RequestChecksumCalculation, timeout::TimeoutConfig},
++    config::{Region, RequestChecksumCalculation, retry::RetryConfig, timeout::TimeoutConfig},
+     error::SdkError,
+     operation::head_object::HeadObjectError,
+     primitives::ByteStream as S3ByteStream,
+@@ -71,6 +71,10 @@ impl S3Backend {
+             .force_path_style(true)
+             // Avoid AWS-chunked trailers unsupported by jCloud S3.
+             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
++            // S3Backend handles retries explicitly (retry_s3 / put_object loop);
++            // disable SDK-level retries to prevent 3x nested amplification and
++            // shared retry-token-bucket exhaustion across concurrent uploads.
++            .retry_config(RetryConfig::disabled())
+             .timeout_config(s3_timeout_config())
+             .build();
+         let client = S3Client::from_conf(s3_config);
+@@ -194,8 +198,9 @@ const S3_PUT_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 256 * 1024;
+ 
+ /// Build explicit client-level socket timeouts so stalled/half-open jCloud S3
+ /// connections abort and feed into `retry_s3` instead of hanging indefinitely.
+-/// Per-operation attempt deadlines are applied separately so multi-GiB
+-/// `put_object` uploads are not cut off by a short metadata timeout.
++/// `put_object` explicitly disables `read_timeout` via `s3_put_timeout_config()`
++/// and applies `put_attempt_timeout(length)` so multi-GiB uploads are not cut off
++/// by the 60s response-header timeout.
+ fn s3_timeout_config() -> TimeoutConfig {
+     TimeoutConfig::builder()
+         .connect_timeout(S3_CONNECT_TIMEOUT)
+@@ -203,6 +208,18 @@ fn s3_timeout_config() -> TimeoutConfig {
+         .build()
+ }
+ 
++/// Disable the client-level HTTP read timeout for `put_object`.
++///
++/// In `aws-smithy-http-client`, `read_timeout` bounds the entire request send
++/// plus wait for the first response byte, which prematurely aborts large
++/// single-part `PutObject` uploads taking longer than `S3_READ_TIMEOUT`.
++fn s3_put_timeout_config() -> TimeoutConfig {
++    TimeoutConfig::builder()
++        .connect_timeout(S3_CONNECT_TIMEOUT)
++        .disable_read_timeout()
++        .build()
++}
++
+ fn put_attempt_timeout(length: u64) -> Duration {
+     let scaled_secs = length / S3_PUT_MIN_THROUGHPUT_BYTES_PER_SEC;
+     Duration::from_secs(scaled_secs.max(S3_PUT_MIN_ATTEMPT_TIMEOUT_SECS))
+@@ -836,7 +853,11 @@ where
+                 .body(body)
+                 .set_metadata(Some(metadata.clone()))
+                 .content_length(length as i64)
+-                .set_content_type(resolved_content_type.clone());
++                .set_content_type(resolved_content_type.clone())
++                .customize()
++                .config_override(
++                    aws_sdk_s3::config::Builder::new().timeout_config(s3_put_timeout_config()),
++                );
+ 
+             match tokio::time::timeout(put_timeout, req.send()).await {
+                 Ok(Ok(_)) => break,
+@@ -1112,4 +1133,102 @@ mod tests {
+         assert_eq!(total_requests.load(Ordering::SeqCst), 4);
+         server.await.unwrap();
+     }
++
++    #[test]
++    fn put_timeout_config_overrides_and_disables_client_read_timeout() {
++        let mut merged = s3_put_timeout_config();
++        merged.take_defaults_from(&s3_timeout_config());
++        assert_eq!(merged.connect_timeout(), Some(S3_CONNECT_TIMEOUT));
++        assert_eq!(merged.read_timeout(), None);
++    }
++
++    #[tokio::test]
++    async fn put_object_does_not_hit_short_client_read_timeout() {
++        use crate::stream_pipe::ByteObject;
++        use aws_sdk_s3::config::Credentials;
++        use bytes::Bytes;
++        use indicatif::ProgressBar;
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpListener;
++
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let mut req = Vec::new();
++            let mut buf = [0u8; 1024];
++            let header_end = loop {
++                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
++                    break pos + 4;
++                }
++                let n = socket.read(&mut buf).await.unwrap();
++                assert!(n > 0);
++                req.extend_from_slice(&buf[..n]);
++            };
++            // Read request body ("hello" = 5 bytes) if not already buffered with headers.
++            let mut body_len = req.len() - header_end;
++            while body_len < 5 {
++                let n = socket.read(&mut buf).await.unwrap();
++                assert!(n > 0);
++                body_len += n;
++            }
++            // Delay response past the client's 50ms read_timeout to verify put_object
++            // overrides read_timeout instead of aborting prematurely.
++            tokio::time::sleep(Duration::from_millis(180)).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nETag: \"5d41402abc4b2a76b9719d911017c592\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++        });
++
++        let s3_conf = aws_sdk_s3::Config::builder()
++            .behavior_version_latest()
++            .region(Region::new("us-east-1"))
++            .endpoint_url(format!("http://{addr}"))
++            .force_path_style(true)
++            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
++            .retry_config(RetryConfig::disabled())
++            .timeout_config(
++                TimeoutConfig::builder()
++                    .connect_timeout(Duration::from_secs(5))
++                    .read_timeout(Duration::from_millis(50))
++                    .build(),
++            )
++            .build();
++        let backend = S3Backend {
++            config: S3Config {
++                endpoint: format!("http://{addr}"),
++                bucket: "bucket".to_string(),
++                prefix: "homebrew-bottles/bottles".to_string(),
++                prefix_hint_mode: None,
++                scan_metadata: false,
++                max_keys: 1000,
++            },
++            client: S3Client::from_conf(s3_conf),
++        };
++        let mission = Mission {
++            progress: ProgressBar::hidden(),
++            client: reqwest::Client::new(),
++            logger: slog::Logger::root(slog::Discard, slog::o!()),
++        };
++
++        let byte_stream = ByteStream {
++            object: ByteObject::Bytes(Some(Bytes::from_static(b"hello"))),
++            length: 5,
++            modified_at: 1_700_000_000,
++            content_type: Some("application/gzip".to_string()),
++        };
++        backend
++            .put_object(
++                &SnapshotMeta::new("joern.bottle.tar.gz".to_string()),
++                byte_stream,
++                &mission,
++            )
++            .await
++            .unwrap();
++        server.await.unwrap();
++    }
+ }
+diff --git a/src/simple_diff_transfer.rs b/src/simple_diff_transfer.rs
+index 795e772..beefe2a 100644
+--- a/src/simple_diff_transfer.rs
++++ b/src/simple_diff_transfer.rs
+@@ -97,6 +97,7 @@ where
+         let client = ClientBuilder::new()
+             .user_agent(crate::utils::user_agent())
+             .connect_timeout(Duration::from_secs(10))
++            .http2_adaptive_window(true)
+             .build()?;
+         info!(logger, "using simple diff transfer"; "config" => format!("{:?}", self.config));
+         info!(logger, "begin transfer"; "source" => self.source.info(), "target" => self.target.info());

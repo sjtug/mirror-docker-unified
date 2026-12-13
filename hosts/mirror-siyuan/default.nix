@@ -1,6 +1,6 @@
 # system-manager host profile for `mirror-siyuan` (mirror.sjtu.edu.cn).
 {
-  config,
+  nixLib,
   self,
   ...
 }:
@@ -8,50 +8,34 @@
   imports = [
     self.systemManagerModules.common
     self.systemManagerModules.mirror-host
-    ../_full-mirror.nix
+    ../_fleet/full-mirror.nix
+    ./iscsi.nix
   ];
 
   # Debian 12 with `security=selinux` (permissive) ships `selinux-policy-default`,
   # which lacks `container_file_t` even though `lxc_contexts` references it;
   # Podman 6.1.4 then passes an invalid `context=...` mount option for container
   # `userdata/shm` tmpfs (`EINVAL`). Disable SELinux container labeling here.
-  environment.etc."containers/containers.conf" = {
-    replaceExisting = true;
-    text = ''
-      [containers]
-      label = false
-    '';
-  };
-
-  # ClickHouse on g-storage is the durable log store; keep systemd-journald in
-  # tmpfs (`Storage=volatile`) and stop forwarding to rsyslog so high-volume
-  # container/sync logs never hammer the 100G virtual root disk (`/dev/vda1`).
-  environment.etc."systemd/journald.conf.d/10-mirror-limits.conf" = {
-    replaceExisting = true;
-    text = ''
-      [Journal]
-      Storage=volatile
-      ForwardToSyslog=no
-      RuntimeMaxUse=512M
-    '';
-  };
+  services.podman.disableSelinuxLabeling = true;
 
   services.mihomo.enable = true;
 
   # Zero-disk-risk compressed RAM swap safety valve (8 GiB zstd zram,
   # vm.swappiness=10, vm.page-cluster=0) for uncapped sync/host memory bursts
   # without touching the tight 100G root disk or 55T iSCSI LUN.
-  services.zramSwap = {
-    enable = true;
-    size = "8G";
-    algorithm = "zstd";
-    swappiness = 10;
-  };
+  services.zramSwap.enable = true;
 
   mirror = {
     enable = true;
-    site = "siyuan";
-    domain = "mirror.sjtu.edu.cn";
+
+    # ClickHouse on g-storage is the durable log store; keep systemd-journald in
+    # tmpfs (`Storage=volatile`) so high-volume container/sync logs never hammer
+    # the 100G virtual root disk (`/dev/vda1`).
+    journald = {
+      storage = "volatile";
+      systemMaxUse = null;
+      runtimeMaxUse = "512M";
+    };
 
     storage = {
       mountpoint = "/mnt/data55T";
@@ -63,6 +47,7 @@
       pgEnv = ./secrets/pg.sops.env;
       logClientCert = ./secrets/log-client.sops.crt;
       logClientKey = ./secrets/log-client.sops.key;
+      archlinuxCnEnv = nixLib.relativeToRoot "secrets/mirrors/lug-secrets.sops.sh";
       gcpCredentials = {
         sopsFile = ./secrets/gcp-pypi-stats.sops.json;
         containerFilename = "sjtug-pypi-stats-b7b67418e54a.json";
@@ -84,21 +69,10 @@
     caddy = {
       memoryMax = "40G";
       goMemLimit = "40960MiB";
-      extraVolumes = [
-        "/etc/ssl/certs/ftp_sjtu:/etc/ssl/certs/ftp_sjtu:ro"
-      ];
-      plugins = {
-        waf.enable = true;
-        bandwidthQuota.enable = true;
-        cerberus = {
-          enable = true;
-          difficulty = 14;
-        };
-      };
     };
 
     sisyphus = {
-      configFile = ./config.toml;
+      concurrentLimit = 10;
       # Aggregate memory limit on sisyphus-sync.slice intentionally omitted by default:
       # per-job rlimit_mem and the admission controller manage capacity.
       # Cap aggregate sync write bandwidth on the 1 Gbps iSCSI LUN so web/git/rsync
@@ -111,7 +85,6 @@
 
     postgres = {
       configFile = ./postgresql.conf;
-      dataDir = "${config.mirror.dataDir}/postgres-data";
       memoryMax = "12G";
     };
 
@@ -120,12 +93,14 @@
       motdFile = ./motd;
     };
 
-    mirrorIntel.memoryMax = "15G";
-
-    collectors = {
-      enable = true;
-      iscsiEnable = true;
-      iscsiCollectorScript = ./mirror-siyuan-iscsi-metrics;
+    mirrorIntel = {
+      # cgroup v2 charges tmpfs shmem pages to mirror-intel.service; keep 8G
+      # app headroom above the 32G scratch tmpfs (host has 125 GiB RAM).
+      memoryMax = "40G";
+      cacheTmpfs = {
+        enable = true;
+        size = "32G";
+      };
     };
   };
 }

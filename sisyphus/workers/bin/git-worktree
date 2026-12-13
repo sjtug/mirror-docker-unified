@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/git.bash
+source "$WORKER_ROOT/lib/git.bash"
+
+git_worktree_sync_pre() {
+  local repo_path="${SISYPHUS_path:?SISYPHUS_path is required}"
+  local origin_url="${SISYPHUS_source:?SISYPHUS_source is required}"
+
+  if [ ! -d "${repo_path}/.git" ]; then
+    local parent_dir tmp_clone
+    parent_dir="$(dirname "$repo_path")"
+    mkdir -p "$parent_dir"
+    tmp_clone="$(mktemp -d "$parent_dir/.git-wt.XXXXXX")"
+    trap 'rm -rf "$tmp_clone"' RETURN
+    git clone "$origin_url" "$tmp_clone/repo"
+    rm -rf "$repo_path"
+    mv "$tmp_clone/repo" "$repo_path"
+  fi
+
+  cd "$repo_path"
+  git remote set-url origin "$origin_url"
+  git fetch --prune origin
+  git remote set-head origin --auto
+
+  local origin_head default_branch
+  origin_head="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD)"
+  default_branch="${origin_head#origin/}"
+
+  git checkout -B "$default_branch" "$origin_head"
+  git branch --set-upstream-to="$origin_head" "$default_branch"
+  git reset --hard "$origin_head"
+  git update-server-info
+  git gc --auto
+  git repack -a -b -d
+}
+
+git_worktree_sync_post() {
+  local repo_path="${SISYPHUS_path:?SISYPHUS_path is required}"
+  git_push_upstream "$repo_path" --all -f
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  git_worktree_sync_pre
+  git_worktree_sync_post
+fi

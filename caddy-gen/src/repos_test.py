@@ -3,9 +3,17 @@ import json
 from pathlib import Path
 
 import pytest
-from build_blocks import *
-from node import node_from_spec
-from repos import *
+from build_blocks import gzip, hidden, log
+from node import Node, node_from_spec
+from repos import (
+    FileServerRepo,
+    ProxyRepo,
+    RedirRepo,
+    bandwidth_quota_path,
+    bandwidth_quota_paths,
+    consolidate_file_server_repos,
+    strip_repo_suffix,
+)
 from storage import local_repository_dirs, validate_config_storage_paths
 
 
@@ -106,14 +114,6 @@ def test_root_file_server_with_yadex_handles_root_directory():
     assert rendered.index("handle @yadex_root") < rendered.index("handle @yadex_dir")
 
 
-def test_handler_order_preserves_security_and_encoded_byte_accounting():
-    assert handler_order() == [
-        Node("order cerberus before redir"),
-        Node("order bandwidth_quota before cerberus"),
-        Node("order waf before bandwidth_quota"),
-    ]
-
-
 def test_bandwidth_quota_paths_cover_only_direct_serving():
     assert bandwidth_quota_path(FileServerRepo("centos", "/srv/centos")) == "/centos/*"
     assert (
@@ -130,61 +130,77 @@ def test_bandwidth_quota_paths_cover_only_direct_serving():
     assert bandwidth_quota_path(RedirRepo("fedora", "https://example.test")) is None
 
 
-def test_bandwidth_quota_policy():
-    assert bandwidth_quota_policy(["/centos/*", "/git/linux.git/*"]) == [
-        Node(
-            "@bandwidth_quota_download",
-            [Node("method GET"), Node("path /centos/* /git/linux.git/*")],
-        ),
-        Node(
-            "bandwidth_quota @bandwidth_quota_download",
-            [
-                Node("state_path {$CADDY_BANDWIDTH_QUOTA_DB:/data/bandwidth-quota.db}"),
-                Node(
-                    "whitelist_file "
-                    "{$CADDY_BANDWIDTH_QUOTA_WHITELIST_FILE:"
-                    "caddy/waf/blacklist/bandwidth-quota-whitelist.txt}"
-                ),
-                Node("ipv4_prefix 24"),
-                Node("ipv6_prefix 64"),
-                Node("window 5h 30GiB"),
-                Node("window 168h 150GiB"),
-                Node("window 720h 500GiB"),
-            ],
-        ),
-    ]
+def test_strip_repo_suffix_enforces_segment_boundary():
+    assert strip_repo_suffix("/srv/mirror/alpine", "alpine") == "/srv/mirror"
+    assert (
+        strip_repo_suffix("/srv/mirror/homebrew-bottles/api", "homebrew-bottles/api")
+        == "/srv/mirror"
+    )
+    assert strip_repo_suffix("/srv/mirror/not-alpine", "alpine") is None
 
-
-def test_waf_policy():
-    waf_dir = "{$CADDY_WAF_DIR:caddy/waf}"
-    ip_blacklist_file = (
-        "{$CADDY_WAF_IP_BLACKLIST_FILE:caddy/waf/blacklist/crawler-ip-blacklist.txt}"
-    )
-    ip_whitelist_file = (
-        "{$CADDY_WAF_IP_WHITELIST_FILE:"
-        "caddy/waf/blacklist/bandwidth-quota-whitelist.txt}"
-    )
-    dns_blacklist_file = (
-        "{$CADDY_WAF_DNS_BLACKLIST_FILE:caddy/waf/blacklist/dns-blacklist.txt}"
-    )
-    assert waf_policy() == [
-        Node(
-            "waf",
-            [
-                Node(f"rule_file {waf_dir}/general-policy.json"),
-                Node(f"rule_file {waf_dir}/crawler-policy.json"),
-                Node(f"ip_blacklist_file {ip_blacklist_file}"),
-                Node(f"ip_whitelist_file {ip_whitelist_file}"),
-                Node(f"dns_blacklist_file {dns_blacklist_file}"),
-                Node("anomaly_threshold 10"),
-                Node("max_request_body_size 1048576"),
-                Node("log_severity info"),
-                Node("log_json"),
-                Node("log_path {$CADDY_WAF_LOG_PATH:/var/log/caddy/waf/waf.log}"),
-                Node("redact_sensitive_data"),
-            ],
+    caddy_gen = _load_caddy_gen_module()
+    assert (
+        caddy_gen.dict_to_repo(
+            {
+                "name": "alpine",
+                "sync": {"path": "/srv/mirror/not-alpine"},
+                "serve": {"mode": "default"},
+            }
         )
-    ]
+        is None
+    )
+
+
+def test_proxy_strip_prefix_polarity():
+    caddy_gen = _load_caddy_gen_module()
+    keep = caddy_gen.dict_to_repo(
+        {
+            "name": "pypi",
+            "serve": {
+                "mode": "proxy",
+                "proxy_to": "mirror.sjtu.edu.cn",
+                "strip_prefix": False,
+            },
+        }
+    )
+    assert isinstance(keep, ProxyRepo)
+    assert keep.strip_prefix is False
+    assert "handle /pypi/*" in str(Node("", keep.as_repo()))
+
+    strip = caddy_gen.dict_to_repo(
+        {
+            "name": "pypi",
+            "serve": {
+                "mode": "proxy",
+                "proxy_to": "mirror.sjtu.edu.cn",
+                "strip_prefix": True,
+            },
+        }
+    )
+    assert isinstance(strip, ProxyRepo)
+    assert strip.strip_prefix is True
+    assert "handle_path /pypi/*" in str(Node("", strip.as_repo()))
+
+
+def test_vector_monitor_route_respects_disabled_upstream():
+    caddy_gen = _load_caddy_gen_module()
+    assert "/monitor/vector" in str(Node("", caddy_gen.common()))
+    disabled = caddy_gen.common(upstreams={"vector": None})
+    assert "/monitor/vector" not in str(Node("", disabled))
+
+
+def test_disabled_none_upstreams_fail_fast():
+    caddy_gen = _load_caddy_gen_module()
+    with pytest.raises(ValueError, match="mirror_intel"):
+        caddy_gen.gen_repos(
+            "ftp.sjtu.edu.cn",
+            [{"name": "pypi", "serve": {"mode": "mirror_intel"}}],
+            True,
+            "ftp",
+            upstreams={"mirror_intel": None},
+        )
+    with pytest.raises(ValueError, match="frontend"):
+        caddy_gen.common(upstreams={"frontend": None}, root_file_server=False)
 
 
 def test_node_from_spec_nested_and_substitutions():
@@ -215,97 +231,110 @@ def test_local_repository_dirs_with_storage_container_dir():
         {
             "name": "alpine",
             "sync": {"path": "/srv/mirror/alpine"},
-            "serve": {"mode": "default"},
+            "serve": {"mode": "default", "path": "/srv/mirror/alpine"},
         },
         {
             "name": "git/linux.git",
             "sync": {"path": "/srv/mirror/git/linux.git"},
-            "serve": {"mode": "git"},
+            "serve": {"mode": "git", "path": "/srv/mirror/git/linux.git"},
         },
         {
             "name": "crates.io-index",
             "sync": {"path": "/srv/mirror/git/crates.io-index"},
-            "serve": {"mode": "default"},
-            "disabled": True,
+            "serve": {"mode": "default", "path": "/srv/mirror/git/crates.io-index"},
+            "hidden": True,
         },
         {
             "name": "dragonflybsd/dports",
             "sync": {"path": "/srv/mirror/dragonflybsd/dports"},
-            "serve": {"mode": "ignore"},
+            "serve": {"mode": "ignore", "path": "/srv/mirror/dragonflybsd/dports"},
         },
         {
             "name": "internal",
             "sync": {"path": "/srv/mirror/internal"},
-            "serve": {"mode": "default", "unified": "disable"},
+            "serve": {
+                "mode": "default",
+                "unified": "disable",
+                "path": "/srv/mirror/internal",
+            },
         },
         {
             "name": "kali-images",
             "sync": {"path": "/srv/mirror/kali-images"},
-            "serve": {"mode": "rsync_gateway"},
+            "serve": {"mode": "rsync_gateway", "path": "/srv/mirror/kali-images"},
         },
         {
             "name": "pypi",
             "sync": {"path": "/srv/mirror/pypi"},
-            "serve": {"mode": "mirror_intel"},
+            "serve": {"mode": "mirror_intel", "path": None},
         },
         {
             "name": "archlinux",
             "sync": {"path": "/srv/mirror/archlinux"},
-            "serve": {"mode": "redir"},
+            "serve": {"mode": "redir", "path": "/srv/mirror/archlinux"},
         },
         {
             "name": "github-release",
             "sync": {"path": "/srv/mirror/github-release"},
-            "serve": {"mode": "redir_force"},
+            "serve": {"mode": "redir_force", "path": "/srv/mirror/github-release"},
         },
         {
             "name": "ext-proxy",
             "sync": {"path": "/srv/mirror/ext-proxy"},
-            "serve": {"mode": "proxy"},
+            "serve": {"mode": "proxy", "path": "/srv/mirror/ext-proxy"},
         },
         {
             "name": "no-path-repo",
             "sync": {},
-            "serve": {"mode": "redir", "target": "https://example.org"},
+            "serve": {"mode": "redir", "target": "https://example.org", "path": None},
         },
     ]
     assert local_repository_dirs(repos, "/srv/mirror") == [
         "alpine",
         "dragonflybsd",
         "git",
+        "internal",
     ]
 
 
 def test_local_repository_dirs_without_storage_container_dir():
     repos = [
-        {"name": "test", "sync": {"path": "/srv/test"}, "serve": {"mode": "default"}},
+        {
+            "name": "test",
+            "sync": {"path": "/srv/test"},
+            "serve": {"mode": "default", "path": "/srv/test"},
+        },
         {
             "name": "TEST",
             "sync": {"path": "/srv/TEST"},
-            "serve": {"mode": "default"},
-            "disabled": True,
+            "serve": {"mode": "default", "path": "/srv/TEST"},
+            "hidden": True,
         },
         {
             "name": "git/linux.git",
             "sync": {"path": "/srv/git/linux.git"},
-            "serve": {"mode": "git"},
+            "serve": {"mode": "git", "path": "/srv/git/linux.git"},
         },
-        {"name": "msys2", "sync": {}, "serve": {"mode": "rsync_gateway"}},
+        {"name": "msys2", "sync": {}, "serve": {"mode": "rsync_gateway", "path": None}},
         {
-            "name": "ignored",
-            "sync": {"path": "/srv/ignored"},
-            "serve": {"mode": "default", "unified": "disable"},
+            "name": "unified-disabled",
+            "sync": {"path": "/srv/unified-disabled"},
+            "serve": {
+                "mode": "default",
+                "unified": "disable",
+                "path": "/srv/unified-disabled",
+            },
         },
     ]
-    assert local_repository_dirs(repos) == ["TEST", "git", "test"]
+    assert local_repository_dirs(repos) == ["TEST", "git", "test", "unified-disabled"]
 
 
-def test_validate_config_storage_paths_resolved_toml_and_declared_paths():
+def test_validate_config_storage_paths_resolved_kdl_and_declared_paths():
     cfg = {
         "declared_storage_paths": [
             {"field": "defaults.sync.env.tmp_path", "path": "/srv/mirror/tmp"},
             {
-                "field": "presets.sync.unused.env.apt_mirror_path",
+                "field": "templates.unused.sync.env.apt_mirror_path",
                 "path": "/srv/mirror/apt",
             },
             {"field": "repos.beta.sync.path", "path": "/srv/mirror/beta-sync"},
@@ -315,9 +344,9 @@ def test_validate_config_storage_paths_resolved_toml_and_declared_paths():
             {
                 "name": "beta",
                 "sync": {
-                    "type": "shell_script",
+                    "type": "command",
                     "path": "/srv/mirror/beta-sync",
-                    "env": {"mirror_path": "/srv/mirror/beta-sync/ubuntu"},
+                    "env": {"state_dir": "/srv/mirror/.state/beta"},
                 },
                 "serve": {
                     "mode": "default",
@@ -382,17 +411,12 @@ def test_validate_config_storage_paths_rejects_resolved_toml_outside_paths(bad_c
         validate_config_storage_paths("test-site", bad_cfg, "/srv/mirror")
 
 
-def test_local_repository_dirs_resolved_toml_preserves_serve_vs_sync_path():
+def test_local_repository_dirs_resolved_kdl_preserves_serve_vs_sync_path():
     repos = [
         {
             "name": "beta",
             "sync": {"path": "/srv/mirror/sync-only-dir/beta"},
             "serve": {"mode": "default", "path": "/srv/mirror/public-dir/beta"},
-        },
-        {
-            "name": "fallback",
-            "sync": {"path": "/srv/mirror/fallback"},
-            "serve": {"mode": "default", "path": None},
         },
         {
             "name": "git/linux.git",
@@ -415,7 +439,7 @@ def test_local_repository_dirs_resolved_toml_preserves_serve_vs_sync_path():
         },
     ]
     assert local_repository_dirs(repos, "/srv/mirror") == [
-        "fallback",
+        "disabled-unified",
         "git",
         "public-dir",
     ]
@@ -550,65 +574,70 @@ def test_caddy_gen_rewrite_config_resolved_toml_roundtrip():
 def test_caddy_gen_run_spec_uses_sisyphus_schema(tmp_path: Path):
     caddy_gen = _load_caddy_gen_module()
 
-    def _make_spec(toml_path: Path) -> Path:
-        spec_path = tmp_path / f"{toml_path.stem}.spec.json"
-        spec_path.write_text(
-            json.dumps(
-                {
-                    "site": "siyuan",
-                    "site_order": ["siyuan"],
-                    "storage_container_dir": "/srv/mirror",
-                    "sites": {
-                        "siyuan": {
-                            "bases": ["mirror.sjtu.edu.cn"],
-                            "config": str(toml_path),
-                        }
-                    },
-                    "global_nodes": ["email test@example.org"],
-                    "site_hooks": {"before_common": {}, "after_common": {}},
-                    "upstreams": {"yadex": "yadex:8880"},
+    templates_kdl = tmp_path / "templates.kdl"
+    templates_kdl.write_text(
+        """
+template "static" {
+    sync external
+    serve default path="/srv/mirror/{name}"
+}
+""",
+        encoding="utf-8",
+    )
+
+    def _make_spec(kdl_path: Path, templates: Path | None = None) -> Path:
+        spec_path = tmp_path / f"{kdl_path.stem}.spec.json"
+        spec: dict = {
+            "site": "siyuan",
+            "site_order": ["siyuan"],
+            "storage_container_dir": "/srv/mirror",
+            "sites": {
+                "siyuan": {
+                    "bases": ["mirror.sjtu.edu.cn"],
+                    "config": str(kdl_path),
                 }
-            ),
-            encoding="utf-8",
-        )
+            },
+            "global_nodes": ["email test@example.org"],
+            "site_hooks": {"before_common": {}, "after_common": {}},
+            "upstreams": {"yadex": "yadex:8880"},
+        }
+        if templates is not None:
+            spec["templates"] = str(templates)
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
         return spec_path
 
-    bad_toml = tmp_path / "bad.toml"
-    bad_toml.write_text(
+    bad_kdl = tmp_path / "bad.kdl"
+    bad_kdl.write_text(
         """
-[presets.sync.unused]
-path = "/mnt/outside/unused"
+template "unused" {
+    sync script="/opt/mirror-workers/bin/rsync" interval="1h" path="/mnt/outside/unused"
+}
 
-[repos.alpine.sync]
-type = "external"
-path = "/srv/mirror/alpine"
-
-[repos.alpine.serve]
-mode = "default"
+(static)repo "alpine"
 """,
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="/srv/mirror"):
-        caddy_gen.run_spec(str(_make_spec(bad_toml)), str(tmp_path / "out-bad"))
+        caddy_gen.run_spec(
+            str(_make_spec(bad_kdl, templates_kdl)), str(tmp_path / "out-bad")
+        )
 
-    good_toml = tmp_path / "good.toml"
-    good_toml.write_text(
+    good_kdl = tmp_path / "good.kdl"
+    good_kdl.write_text(
         """
-[presets.sync.unused_ok]
-path = "/srv/mirror/unused"
+template "unused-ok" {
+    sync script="/opt/mirror-workers/bin/rsync" interval="1h" path="/srv/mirror/unused"
+}
 
-[repos.beta.sync]
-type = "external"
-path = "/srv/mirror/beta-sync"
-
-[repos.beta.serve]
-mode = "default"
-path = "/srv/mirror/beta"
+repo "beta" {
+    sync script="/opt/mirror-workers/bin/rsync" interval="1h" path="/srv/mirror/beta-sync"
+    serve default path="/srv/mirror/beta"
+}
 """,
         encoding="utf-8",
     )
     out_good = tmp_path / "out-good"
-    caddy_gen.run_spec(str(_make_spec(good_toml)), str(out_good))
+    caddy_gen.run_spec(str(_make_spec(good_kdl, templates_kdl)), str(out_good))
     assert (out_good / "Caddyfile").is_file()
     caddyfile_text = (out_good / "Caddyfile").read_text(encoding="utf-8")
     assert "root /srv/mirror" in caddyfile_text
@@ -650,7 +679,7 @@ def test_nested_file_server_under_proxy_repo_enables_local_gzip_and_precedes_pro
         {
             "name": "homebrew-bottles/api",
             "sync": {"path": "/srv/mirror/homebrew-bottles/api"},
-            "serve": {"mode": "default"},
+            "serve": {"mode": "default", "path": "/srv/mirror/homebrew-bottles/api"},
         },
     ]
     _, _, https_nodes, _, _ = caddy_gen.gen_repos(
@@ -676,17 +705,20 @@ def test_git_repos_consolidate_include_git_index_and_dot_git_alias():
         {
             "name": "git/linux.git",
             "sync": {"path": "/srv/mirror/git/linux.git"},
-            "serve": {"mode": "git"},
+            "serve": {"mode": "git", "path": "/srv/mirror/git/linux.git"},
         },
         {
             "name": "git/lean4-packages/aesop",
             "sync": {"path": "/srv/mirror/git/lean4-packages/aesop.git"},
-            "serve": {"mode": "git"},
+            "serve": {
+                "mode": "git",
+                "path": "/srv/mirror/git/lean4-packages/aesop.git",
+            },
         },
         {
             "name": "crates.io-index",
             "sync": {"path": "/srv/mirror/git/crates.io-index"},
-            "serve": {"mode": "default"},
+            "serve": {"mode": "default", "path": "/srv/mirror/git/crates.io-index"},
         },
     ]
     _, _, https_nodes, _, quota_paths = caddy_gen.gen_repos(
@@ -743,3 +775,37 @@ def test_file_server_extra_directives_are_route_siblings() -> None:
         '\theader Cache-Control "public, max-age=60"\n'
         "\tfile_server {"
     ) in rendered_plain
+
+
+def test_mirror_id_header_custom_and_disabled() -> None:
+    caddy_gen = _load_caddy_gen_module()
+    cfg = {
+        "repos": [
+            {
+                "name": "alpine",
+                "sync": {"path": "/srv/mirror/alpine"},
+                "serve": {"mode": "default", "path": "/srv/mirror/alpine"},
+            }
+        ]
+    }
+    custom_caddyfile, _, _ = caddy_gen.generate_site_artifacts(
+        "example",
+        ["mirror.example.org"],
+        cfg,
+        ["alpine"],
+        [Node("email ops@example.org")],
+        mirror_id_header="x-mirror-id",
+    )
+    assert "header * x-mirror-id example" in custom_caddyfile
+    assert "x-sjtug-mirror-id" not in custom_caddyfile
+
+    disabled_caddyfile, _, _ = caddy_gen.generate_site_artifacts(
+        "example",
+        ["mirror.example.org"],
+        cfg,
+        ["alpine"],
+        [Node("email ops@example.org")],
+        mirror_id_header=None,
+    )
+    assert "x-mirror-id" not in disabled_caddyfile
+    assert "x-sjtug-mirror-id" not in disabled_caddyfile

@@ -5,10 +5,11 @@
   sisyphusSrc,
 }:
 let
-  cleanedSrc =
-    if builtins.isPath sisyphusSrc then
+  cleanSisyphusSrc =
+    src:
+    if builtins.isPath src then
       lib.cleanSourceWith {
-        src = sisyphusSrc;
+        inherit src;
         filter =
           path: type:
           let
@@ -25,13 +26,20 @@ let
           );
       }
     else
-      sisyphusSrc;
+      src;
+
+  cleanedSrc = cleanSisyphusSrc sisyphusSrc;
 
   cargoToml = lib.importTOML "${cleanedSrc}/Cargo.toml";
+  version =
+    if builtins.isString (cargoToml.package.version or null) then
+      cargoToml.package.version
+    else
+      cargoToml.workspace.package.version;
 in
 rustPlatform.buildRustPackage {
   pname = "sisyphus";
-  version = cargoToml.package.version;
+  inherit version;
 
   src = cleanedSrc;
 
@@ -52,6 +60,7 @@ rustPlatform.buildRustPackage {
 
   passthru = {
     hasSchemaPython = true;
+    cleanSrc = cleanSisyphusSrc;
   };
 
   meta = {

@@ -53,7 +53,6 @@
     fast-nix-gc = {
       url = "github:Mic92/fast-nix-gc";
       inputs.nixpkgs.follows = "nixpkgs";
-      inputs.treefmt-nix.follows = "treefmt-nix";
     };
     deploy-rs = {
       url = "github:serokell/deploy-rs";

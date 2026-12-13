@@ -1,0 +1,698 @@
+diff --git a/src/common.rs b/src/common.rs
+index 0ea2a18..1f9b2cf 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -301,12 +301,22 @@ pub struct Endpoints {
+     pub pypi_simple: String,
+     pub opam_cache: String,
+     pub gradle_distribution: String,
++    /// Upstream codeload endpoint for `omniflake` GitHub tarballs (defaults to `https://codeload.github.com`).
++    #[serde(default = "default_omniflake_endpoint")]
++    pub omniflake: String,
++    /// Optional local filesystem root for synced `omniflake` artifacts (e.g. `/srv/mirror/omniflake`).
++    #[serde(default)]
++    pub omniflake_local_path: Option<PathBuf>,
+     /// Upstream override rules.
+     pub overrides: Vec<EndpointOverride>,
+     /// Paths starting with any of these prefixes are served directly from S3 storage (returning 404 when absent).
+     pub s3_only: Vec<String>,
+ }
+
++fn default_omniflake_endpoint() -> String {
++    "https://codeload.github.com".to_string()
++}
++
+ fn default_s3_region() -> String {
+     "default".to_string()
+ }
+@@ -361,6 +371,17 @@ pub struct GithubReleaseConfig {
+     pub allow: Vec<String>,
+ }
+
++/// Configuration for `omniflake` GitHub tarball allowlisting.
++#[derive(Default, Clone, Deserialize, Debug, Eq, PartialEq)]
++pub struct OmniflakeConfig {
++    /// Inline allowed `owner/repo` entries (case-insensitive).
++    #[serde(default)]
++    pub allow: Vec<String>,
++    /// Optional path to a newline-separated `owner/repo` whitelist file (e.g. `ALL.txt`).
++    #[serde(default)]
++    pub allow_file: Option<PathBuf>,
++}
++
+ /// Global application config.
+ #[derive(Default, Clone, Deserialize, Debug, Eq, PartialEq)]
+ pub struct Config {
+@@ -405,6 +426,9 @@ pub struct Config {
+     pub download_timeout: u64,
+     /// Github release related configs.
+     pub github_release: GithubReleaseConfig,
++    /// Omniflake tarball allowlist config.
++    #[serde(default)]
++    pub omniflake: OmniflakeConfig,
+     /// Path of temporary buffer directory.
+     pub buffer_path: PathBuf,
+     /// Delay between temporary cache directory size scans.
+@@ -504,11 +528,17 @@ pub fn rocket_toml_path() -> String {
+ }
+
+ pub fn collect_config() -> Config {
+-    let figment = Figment::new()
++    let mut figment = Figment::new()
+         .merge(Serialized::default("address", "127.0.0.1"))
+         .merge(Serialized::default("port", 8000))
+         .merge(Toml::file(rocket_toml_path()).nested()) // For backward compatibility
+         .merge(Toml::file("mirror-intel.toml").nested());
++    if let Ok(path) = std::env::var("MIRROR_INTEL_OMNIFLAKE_ALLOW_FILE") {
++        let trimmed = path.trim();
++        if !trimmed.is_empty() {
++            figment = figment.merge(Serialized::default("omniflake.allow_file", trimmed));
++        }
++    }
+     figment.extract().expect("config")
+ }
+
+@@ -519,7 +549,7 @@ mod tests {
+
+     use crate::Config;
+     use crate::common::{
+-        EndpointOverride, Endpoints, GithubReleaseConfig, S3Config, collect_config,
++        EndpointOverride, Endpoints, GithubReleaseConfig, OmniflakeConfig, S3Config, collect_config,
+     };
+
+     #[allow(clippy::result_large_err)]
+@@ -562,6 +592,8 @@ mod tests {
+                     pypi_simple: "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple".into(),
+                     opam_cache: "https://opam.ocaml.org/cache".into(),
+                     gradle_distribution: "https://services.gradle.org/distributions".into(),
++                    omniflake: "https://codeload.github.com".into(),
++                    omniflake_local_path: None,
+                     overrides: vec![
+                         EndpointOverride {
+                             name: "flutter".into(),
+@@ -598,6 +630,7 @@ mod tests {
+                 github_release: GithubReleaseConfig {
+                     allow: vec!["sjtug/lug/".into(), "FreeCAD/FreeCAD/".into()],
+                 },
++                omniflake: OmniflakeConfig::default(),
+                 buffer_path: "/mnt/cache/".into(),
+                 cache_size_scan_interval_secs: 3600,
+                 workers: None,
+diff --git a/src/main.rs b/src/main.rs
+index 3b758a4..1721981 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -30,6 +30,7 @@ mod cache_metrics;
+ mod common;
+ mod error;
+ mod intel_path;
++mod omniflake;
+ mod pypi_index;
+ mod queue;
+ mod repos;
+diff --git a/src/omniflake.rs b/src/omniflake.rs
+new file mode 100644
+index 0000000..3b18ff6
+--- /dev/null
++++ b/src/omniflake.rs
+@@ -0,0 +1,526 @@
++//! Omniflake tarball mirror endpoints.
++//!
++//! Serves:
++//! - `/omniflake/` — minimal landing page linking `ALL.txt` and `flake.tar.gz`.
++//! - `/omniflake/ALL.txt` — canonical newline-separated `owner/repo` whitelist.
++//! - `/omniflake/flake.tar.gz` — latest deterministic patched omniflake tarball
++//!   with `Link: <{base_url}/omniflake/releases/{filename}>; rel="immutable"` so
++//!   Nix locks the immutable release URL in `flake.lock`.
++//! - `/omniflake/releases/{filename}` — immutable release snapshots.
++//! - `/omniflake/tarballs/{owner}/{repo}/{rev}.tar.gz` — allowlisted GitHub
++//!   tarballs cached in S3 and fetched from `codeload.github.com` on miss.
++
++use std::collections::{HashMap, HashSet};
++use std::path::{Path, PathBuf};
++use std::sync::{LazyLock, RwLock};
++use std::time::SystemTime;
++
++use actix_web::http::{Method, Uri, header};
++use actix_web::{HttpRequest, HttpResponse, guard, web};
++use tracing::warn;
++
++use crate::common::{Config, IntelMission, IntelResponse, OmniflakeConfig};
++use crate::error::Result;
++use crate::intel_path::IntelPath;
++use crate::repos::{RouteAction, SimpleRequest, serve_local_file, simple_intel_response};
++
++#[derive(Clone)]
++struct CachedFileAllowlist {
++    mtime: Option<SystemTime>,
++    len: u64,
++    repos: HashSet<String>,
++}
++
++static FILE_ALLOWLIST_CACHE: LazyLock<RwLock<HashMap<PathBuf, CachedFileAllowlist>>> =
++    LazyLock::new(|| RwLock::new(HashMap::new()));
++
++pub fn configure_routes(config: &mut web::ServiceConfig) {
++    config
++        .route(
++            "/omniflake/",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(omniflake_index),
++        )
++        .route(
++            "/omniflake/ALL.txt",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(omniflake_all_txt),
++        )
++        .route(
++            "/omniflake/flake.tar.gz",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(omniflake_latest_tarball),
++        )
++        .route(
++            "/omniflake/releases/{filename}",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(omniflake_release_tarball),
++        )
++        .route(
++            "/omniflake/tarballs/{path:.+}",
++            web::route()
++                .guard(guard::Any(guard::Get()).or(guard::Head()))
++                .to(omniflake_tarball),
++        );
++}
++
++fn is_valid_github_ident(ident: &str) -> bool {
++    !ident.is_empty()
++        && ident != "."
++        && ident != ".."
++        && ident
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
++}
++
++fn is_valid_git_rev(rev: &str) -> bool {
++    rev.len() == 40
++        && rev
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn normalize_repo_entry(line: &str) -> Option<String> {
++    let trimmed = line.split('#').next().unwrap_or("").trim();
++    if trimmed.is_empty() {
++        return None;
++    }
++    let trimmed = trimmed.trim_end_matches('/');
++    let (owner, repo) = trimmed.split_once('/')?;
++    if repo.contains('/') || !is_valid_github_ident(owner) || !is_valid_github_ident(repo) {
++        return None;
++    }
++    Some(format!(
++        "{}/{}",
++        owner.to_ascii_lowercase(),
++        repo.to_ascii_lowercase()
++    ))
++}
++
++/// Parse `{owner}/{repo}/{rev}.tar.gz` into `(owner, repo, rev)`.
++pub(crate) fn parse_omniflake_tarball_path(path: &str) -> Option<(&str, &str, &str)> {
++    let mut parts = path.split('/');
++    let owner = parts.next()?;
++    let repo = parts.next()?;
++    let file = parts.next()?;
++    if parts.next().is_some() {
++        return None;
++    }
++    let rev = file.strip_suffix(".tar.gz")?;
++    if !is_valid_github_ident(owner) || !is_valid_github_ident(repo) || !is_valid_git_rev(rev) {
++        return None;
++    }
++    Some((owner, repo, rev))
++}
++
++pub(crate) fn is_safe_release_filename(filename: &str) -> bool {
++    filename.starts_with("omniflake-")
++        && filename.ends_with(".tar.gz")
++        && !filename.contains("..")
++        && filename
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
++}
++
++fn load_allowlist_from_file(path: &Path) -> Option<HashSet<String>> {
++    let meta = std::fs::metadata(path).ok()?;
++    let mtime = meta.modified().ok();
++    let len = meta.len();
++
++    if let Ok(guard) = FILE_ALLOWLIST_CACHE.read()
++        && let Some(cached) = guard.get(path)
++        && cached.mtime == mtime
++        && cached.len == len
++    {
++        return Some(cached.repos.clone());
++    }
++
++    let content = match std::fs::read_to_string(path) {
++        Ok(c) => c,
++        Err(err) => {
++            warn!(?path, ?err, "failed to read omniflake allow_file");
++            return None;
++        }
++    };
++    let repos: HashSet<String> = content.lines().filter_map(normalize_repo_entry).collect();
++
++    if let Ok(mut guard) = FILE_ALLOWLIST_CACHE.write() {
++        guard.insert(
++            path.to_path_buf(),
++            CachedFileAllowlist {
++                mtime,
++                len,
++                repos: repos.clone(),
++            },
++        );
++    }
++    Some(repos)
++}
++
++pub(crate) fn is_repo_allowed(cfg: &OmniflakeConfig, owner: &str, repo: &str) -> bool {
++    let needle = format!(
++        "{}/{}",
++        owner.to_ascii_lowercase(),
++        repo.to_ascii_lowercase()
++    );
++    if cfg
++        .allow
++        .iter()
++        .filter_map(|s| normalize_repo_entry(s))
++        .any(|allowed| allowed == needle)
++    {
++        return true;
++    }
++    if let Some(ref allow_file) = cfg.allow_file
++        && let Some(repos) = load_allowlist_from_file(allow_file)
++    {
++        return repos.contains(&needle);
++    }
++    false
++}
++
++fn insert_cache_control(resp: &mut HttpResponse, value: &'static str) {
++    if let Ok(hv) = header::HeaderValue::from_str(value) {
++        resp.headers_mut().insert(header::CACHE_CONTROL, hv);
++    }
++}
++
++async fn omniflake_index(req: HttpRequest, config: web::Data<Config>) -> HttpResponse {
++    if config.endpoints.omniflake_local_path.is_none() && config.omniflake.allow_file.is_none() {
++        return HttpResponse::NotFound().finish();
++    }
++    let base_url = config.base_url.trim_end_matches('/');
++    let body = format!(
++        "<!doctype html>\n\
++         <meta charset=\"utf-8\">\n\
++         <title>SJTUG omniflake mirror</title>\n\
++         <h1>SJTUG omniflake mirror</h1>\n\
++         <ul>\n\
++         <li><a href=\"/omniflake/flake.tar.gz\">flake.tar.gz</a> (latest patched flake; sends <code>Link: rel=&quot;immutable&quot;</code>)</li>\n\
++         <li><a href=\"/omniflake/ALL.txt\">ALL.txt</a> (whitelisted <code>owner/repo</code> list)</li>\n\
++         </ul>\n\
++         <p>Omniflake&apos;s own non-nixpkgs foundation inputs (<code>flake-compat</code>, <code>flake-parts</code>, <code>flake-utils</code>, <code>nixpkgs-lib</code>, <code>systems</code>) are mirrored via Git under <code>{base_url}/git/nix-flakes/</code>.</p>\n\
++         <p>For <code>nixpkgs</code>, pick a mirror from <a href=\"https://help.mirrors.cernet.edu.cn/nixpkgs.git\">MirrorZ nixpkgs.git Help</a> and wire it with <code>follows</code>:</p>\n\
++         <pre>{{\n\
++  # Pick a nixpkgs.git mirror from https://help.mirrors.cernet.edu.cn/nixpkgs.git\n\
++  inputs.nixpkgs.url = \"git+https://&lt;mirror-url&gt;/git/nixpkgs.git?ref=nixos-unstable&amp;shallow=1\";\n\
++  inputs.omniflake.url = \"{base_url}/omniflake/flake.tar.gz\";\n\
++  inputs.omniflake.inputs.nixpkgs.follows = \"nixpkgs\";\n\
++}}</pre>\n"
++    );
++    if req.method() == Method::HEAD {
++        HttpResponse::Ok()
++            .content_type("text/html; charset=utf-8")
++            .insert_header((header::CONTENT_LENGTH, body.len()))
++            .finish()
++    } else {
++        HttpResponse::Ok()
++            .content_type("text/html; charset=utf-8")
++            .body(body)
++    }
++}
++
++async fn omniflake_all_txt(req: HttpRequest, config: web::Data<Config>) -> HttpResponse {
++    let mut candidates: Vec<PathBuf> = Vec::new();
++    if let Some(ref local_root) = config.endpoints.omniflake_local_path {
++        candidates.push(local_root.join("ALL.txt"));
++    }
++    if let Some(ref allow_file) = config.omniflake.allow_file {
++        candidates.push(allow_file.clone());
++    }
++
++    for candidate in candidates {
++        if let Some(mut resp) = serve_local_file(&candidate, &req).await {
++            resp.headers_mut().insert(
++                header::CONTENT_TYPE,
++                header::HeaderValue::from_static("text/plain; charset=utf-8"),
++            );
++            insert_cache_control(&mut resp, "public, max-age=300");
++            return resp;
++        }
++    }
++    HttpResponse::NotFound().finish()
++}
++
++async fn omniflake_latest_tarball(req: HttpRequest, config: web::Data<Config>) -> HttpResponse {
++    let Some(ref local_root) = config.endpoints.omniflake_local_path else {
++        return HttpResponse::NotFound().finish();
++    };
++    let latest_path = local_root.join("latest.txt");
++    let raw = match tokio::fs::read_to_string(&latest_path).await {
++        Ok(s) => s,
++        Err(_) => return HttpResponse::NotFound().finish(),
++    };
++    let filename = raw.trim();
++    if !is_safe_release_filename(filename) {
++        warn!(%filename, "unsafe filename in omniflake latest.txt");
++        return HttpResponse::InternalServerError().finish();
++    }
++
++    let release_path = local_root.join("releases").join(filename);
++    let Some(mut resp) = serve_local_file(&release_path, &req).await else {
++        return HttpResponse::NotFound().finish();
++    };
++
++    let immutable_url = format!(
++        "{}/omniflake/releases/{filename}",
++        config.base_url.trim_end_matches('/')
++    );
++    if let Ok(link_val) =
++        header::HeaderValue::from_str(&format!("<{immutable_url}>; rel=\"immutable\""))
++    {
++        resp.headers_mut().insert(header::LINK, link_val);
++    }
++    insert_cache_control(&mut resp, "public, max-age=60");
++    resp
++}
++
++async fn omniflake_release_tarball(
++    req: HttpRequest,
++    filename: web::Path<String>,
++    config: web::Data<Config>,
++) -> HttpResponse {
++    let filename = filename.into_inner();
++    if !is_safe_release_filename(&filename) {
++        return HttpResponse::NotFound().finish();
++    }
++    let Some(ref local_root) = config.endpoints.omniflake_local_path else {
++        return HttpResponse::NotFound().finish();
++    };
++    let release_path = local_root.join("releases").join(&filename);
++    let Some(mut resp) = serve_local_file(&release_path, &req).await else {
++        return HttpResponse::NotFound().finish();
++    };
++    insert_cache_control(&mut resp, "public, max-age=31536000, immutable");
++    resp
++}
++
++async fn omniflake_tarball(
++    path: IntelPath,
++    method: Method,
++    uri: Uri,
++    intel_mission: web::Data<IntelMission>,
++    config: web::Data<Config>,
++) -> Result<IntelResponse> {
++    let raw_path = path.to_string();
++    let Some((owner, repo, rev)) = parse_omniflake_tarball_path(&raw_path) else {
++        return Ok(HttpResponse::NotFound().finish().into());
++    };
++    if !is_repo_allowed(&config.omniflake, owner, repo) {
++        return Ok(HttpResponse::NotFound().finish().into());
++    }
++
++    let upstream_path = format!("{owner}/{repo}/legacy.tar.gz/{rev}");
++    simple_intel_response(
++        SimpleRequest {
++            route: "omniflake/tarballs",
++            origin: config.endpoints.omniflake.clone(),
++            path: upstream_path,
++            action: RouteAction::Cache,
++            method,
++            uri,
++        },
++        intel_mission,
++        config,
++    )
++    .await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use actix_web::{App, test as actix_test};
++    use httpmock::prelude::*;
++    use std::sync::Arc;
++
++    use crate::common::{Metrics, S3Health};
++    use crate::s3_cache::PrefetchCache;
++
++    fn make_mission(config: &Config) -> IntelMission {
++        let client = reqwest::Client::new();
++        IntelMission {
++            tx: None,
++            client: client.clone(),
++            prefetch_client: client,
++            metrics: Arc::new(Metrics::default()),
++            s3_health: S3Health::default(),
++            s3_client: Arc::new(crate::storage::get_anonymous_s3_client(&config.s3)),
++            prefetch_cache: Arc::new(PrefetchCache::new(std::time::Duration::from_secs(60))),
++        }
++    }
++
++    #[test]
++    fn parses_tarball_paths_strictly() {
++        let rev = "da67096a3b9bf56a91d16901293e51ba5b49a27e";
++        assert_eq!(
++            parse_omniflake_tarball_path(&format!("nix-systems/default/{rev}.tar.gz")),
++            Some(("nix-systems", "default", rev))
++        );
++        assert_eq!(
++            parse_omniflake_tarball_path(&format!("NixOS/nixpkgs/{rev}.tar.gz")),
++            Some(("NixOS", "nixpkgs", rev))
++        );
++        // Reject uppercase hex, short rev, traversal, wrong suffix, extra segments.
++        assert_eq!(
++            parse_omniflake_tarball_path(
++                "nix-systems/default/DA67096A3B9BF56A91D16901293E51BA5B49A27E.tar.gz"
++            ),
++            None
++        );
++        assert_eq!(
++            parse_omniflake_tarball_path("nix-systems/default/main.tar.gz"),
++            None
++        );
++        assert_eq!(
++            parse_omniflake_tarball_path(&format!("../etc/passwd/{rev}.tar.gz")),
++            None
++        );
++        assert_eq!(
++            parse_omniflake_tarball_path(&format!("nix-systems/default/{rev}.zip")),
++            None
++        );
++    }
++
++    #[test]
++    fn allowlist_file_case_insensitive_and_comments() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = dir.path().join("ALL.txt");
++        std::fs::write(&file, "# comment\n\nNixOS/nixpkgs\nniri-wm/niri # inline\n").unwrap();
++
++        let cfg = OmniflakeConfig {
++            allow: vec!["Mic92/sops-nix".into()],
++            allow_file: Some(file),
++        };
++        assert!(is_repo_allowed(&cfg, "nixos", "NIXPKGS"));
++        assert!(is_repo_allowed(&cfg, "niri-wm", "niri"));
++        assert!(is_repo_allowed(&cfg, "mic92", "sops-nix"));
++        assert!(!is_repo_allowed(&cfg, "evil", "repo"));
++    }
++
++    #[actix_web::test]
++    async fn serves_all_txt_immutable_flake_and_allowlisted_tarballs() {
++        let s3_mock = MockServer::start();
++        let codeload_mock = MockServer::start();
++        let rev = "da67096a3b9bf56a91d16901293e51ba5b49a27e";
++        let release_name = "omniflake-bc9a1a3ddc3a-1234abcd.tar.gz";
++
++        s3_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD).path(format!(
++                "/bucket/omniflake/tarballs/nix-systems/default/legacy.tar.gz/{rev}"
++            ));
++            then.status(404);
++        });
++
++        codeload_mock.mock(|when, then| {
++            when.method(httpmock::Method::HEAD)
++                .path(format!("/nix-systems/default/legacy.tar.gz/{rev}"));
++            then.status(200);
++        });
++
++        let dir = tempfile::tempdir().unwrap();
++        let releases_dir = dir.path().join("releases");
++        std::fs::create_dir_all(&releases_dir).unwrap();
++        std::fs::write(
++            dir.path().join("ALL.txt"),
++            "nix-systems/default\nniri-wm/niri\n",
++        )
++        .unwrap();
++        std::fs::write(releases_dir.join(release_name), b"fake-tar-gz-bytes").unwrap();
++        std::fs::write(dir.path().join("latest.txt"), format!("{release_name}\n")).unwrap();
++
++        let config = Config {
++            base_url: "https://mirror.sjtu.edu.cn".into(),
++            s3: crate::common::S3Config {
++                bucket: "bucket".into(),
++                endpoint: s3_mock.base_url(),
++                website_endpoint: s3_mock.base_url(),
++                ..Default::default()
++            },
++            endpoints: crate::common::Endpoints {
++                omniflake: codeload_mock.base_url(),
++                omniflake_local_path: Some(dir.path().to_path_buf()),
++                ..Default::default()
++            },
++            omniflake: OmniflakeConfig {
++                allow: vec![],
++                allow_file: Some(dir.path().join("ALL.txt")),
++            },
++            ..Default::default()
++        };
++
++        let mission = make_mission(&config);
++        let app = actix_test::init_service(
++            App::new()
++                .app_data(web::Data::new(config))
++                .app_data(web::Data::new(mission))
++                .configure(configure_routes),
++        )
++        .await;
++
++        // 1. ALL.txt
++        let req = actix_test::TestRequest::get()
++            .uri("/omniflake/ALL.txt")
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), 200);
++        assert_eq!(
++            resp.headers().get(header::CONTENT_TYPE).unwrap(),
++            "text/plain; charset=utf-8"
++        );
++        let body = actix_test::read_body(resp).await;
++        assert_eq!(body.as_ref(), b"nix-systems/default\nniri-wm/niri\n");
++
++        // 2. flake.tar.gz sends Link: rel="immutable"
++        let req = actix_test::TestRequest::get()
++            .uri("/omniflake/flake.tar.gz")
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), 200);
++        assert_eq!(
++            resp.headers().get(header::LINK).unwrap(),
++            &format!(
++                "<https://mirror.sjtu.edu.cn/omniflake/releases/{release_name}>; rel=\"immutable\""
++            )
++        );
++        let body = actix_test::read_body(resp).await;
++        assert_eq!(body.as_ref(), b"fake-tar-gz-bytes");
++
++        // 3. immutable release tarball has immutable Cache-Control
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/omniflake/releases/{release_name}"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), 200);
++        assert_eq!(
++            resp.headers().get(header::CACHE_CONTROL).unwrap(),
++            "public, max-age=31536000, immutable"
++        );
++
++        // 4. allowlisted tarball resolves to codeload on S3 miss (302)
++        let req = actix_test::TestRequest::get()
++            .uri(&format!(
++                "/omniflake/tarballs/nix-systems/default/{rev}.tar.gz"
++            ))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), 302);
++        assert_eq!(
++            resp.headers().get(header::LOCATION).unwrap(),
++            &format!(
++                "{}/nix-systems/default/legacy.tar.gz/{rev}",
++                codeload_mock.base_url()
++            )
++        );
++
++        // 5. non-whitelisted repo returns 404
++        let req = actix_test::TestRequest::get()
++            .uri(&format!("/omniflake/tarballs/unlisted/repo/{rev}.tar.gz"))
++            .to_request();
++        let resp = actix_test::call_service(&app, req).await;
++        assert_eq!(resp.status(), 404);
++    }
++}
+diff --git a/src/repos.rs b/src/repos.rs
+index 4135df1..d431d45 100644
+--- a/src/repos.rs
++++ b/src/repos.rs
+@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+ use crate::error::Result;
+ use crate::intel_path::IntelPath;
++use crate::omniflake;
+ use crate::pypi_index;
+ use crate::{
+     Error,
+@@ -37,16 +38,16 @@ pub enum RouteAction {
+     Redirect,
+ }
+
+-struct SimpleRequest {
+-    route: &'static str,
+-    origin: String,
+-    path: String,
+-    action: RouteAction,
+-    method: Method,
+-    uri: Uri,
++pub(crate) struct SimpleRequest {
++    pub route: &'static str,
++    pub origin: String,
++    pub path: String,
++    pub action: RouteAction,
++    pub method: Method,
++    pub uri: Uri,
+ }
+
+-async fn simple_intel_response(
++pub(crate) async fn simple_intel_response(
+     request: SimpleRequest,
+     intel_mission: web::Data<IntelMission>,
+     config: web::Data<Config>,
+@@ -565,6 +566,7 @@ pub fn configure_repo_routes(config: &mut web::ServiceConfig) {
+             "/nix-channels/store/{path:.+}",
+             nix_intel(|c| &c.nix_channels_store, "nix-channels/store"),
+         );
++    omniflake::configure_routes(config);
+ }
+
+ const LOCAL_FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+@@ -672,7 +674,7 @@ fn parse_single_byte_range(
+     Some(Ok((start, end)))
+ }
+
+-async fn serve_local_file(path: &Path, req: &HttpRequest) -> Option<HttpResponse> {
++pub(crate) async fn serve_local_file(path: &Path, req: &HttpRequest) -> Option<HttpResponse> {
+     let mut file = tokio::fs::File::open(path).await.ok()?;
+     let metadata = file.metadata().await.ok()?;
+     if !metadata.is_file() {

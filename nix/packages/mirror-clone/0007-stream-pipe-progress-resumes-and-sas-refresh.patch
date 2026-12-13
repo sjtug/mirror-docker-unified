@@ -1,0 +1,716 @@
+diff --git a/src/stream_pipe.rs b/src/stream_pipe.rs
+index 9256518..3c147e9 100644
+--- a/src/stream_pipe.rs
++++ b/src/stream_pipe.rs
+@@ -16,7 +16,7 @@ use std::time::Duration;
+ 
+ use async_trait::async_trait;
+ use bytes::Bytes;
+-use chrono::DateTime;
++use chrono::{DateTime, Utc};
+ 
+ use crate::common::{Mission, SnapshotConfig, TransferURL};
+ use crate::error::{Error, Result};
+@@ -27,11 +27,14 @@ use futures_util::StreamExt;
+ use slog::{debug, warn};
+ use tokio::fs::OpenOptions;
+ use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
++use url::Url;
+ 
+ const DOWNLOAD_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+ const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+ const DOWNLOAD_MAX_ATTEMPTS: usize = 4;
++const DOWNLOAD_MAX_RESUMES: usize = 64;
+ const DOWNLOAD_RETRY_BASE: Duration = Duration::from_secs(1);
++const SIGNED_URL_REFRESH_MARGIN: Duration = Duration::from_secs(30);
+ 
+ struct TempFileGuard {
+     path: Option<String>,
+@@ -141,6 +144,30 @@ fn is_retryable_download_error(err: &Error) -> bool {
+     }
+ }
+ 
++fn is_retryable_source_refresh_error(err: &Error) -> bool {
++    is_retryable_download_error(err)
++        || matches!(err, Error::HTTPError(status) if is_retryable_download_status(*status))
++}
++
++/// Extract an RFC 3339 expiry timestamp from an Azure Blob SAS URL's `se=` query parameter
++/// (used by GHCR / `pkg-containers.githubusercontent.com` short-lived signed URLs).
++fn parse_signed_url_expiry(raw_url: &str) -> Option<DateTime<Utc>> {
++    let parsed = Url::parse(raw_url).ok()?;
++    for (k, v) in parsed.query_pairs() {
++        if k == "se"
++            && let Ok(dt) = DateTime::parse_from_rfc3339(&v)
++        {
++            return Some(dt.with_timezone(&Utc));
++        }
++    }
++    None
++}
++
++fn is_signed_url_expiring(raw_url: &str, now: DateTime<Utc>, margin: Duration) -> bool {
++    let margin = chrono::Duration::from_std(margin).unwrap_or_default();
++    parse_signed_url_expiry(raw_url).is_some_and(|exp| exp <= now + margin)
++}
++
+ fn retry_delay(base: Duration, attempt: usize) -> Duration {
+     base * (1u32 << attempt.saturating_sub(1).min(10))
+ }
+@@ -233,6 +260,33 @@ impl<Source> ByteStreamPipe<Source> {
+         max_attempts: usize,
+         retry_base: Duration,
+     ) -> Result<ByteStream>
++    where
++        Snapshot: Key + Metadata,
++        Source: SourceStorage<Snapshot, TransferURL>,
++    {
++        self.download_with_resume_policy(
++            snapshot,
++            mission,
++            send_timeout,
++            chunk_timeout,
++            max_attempts,
++            DOWNLOAD_MAX_RESUMES,
++            retry_base,
++        )
++        .await
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    async fn download_with_resume_policy<Snapshot>(
++        &self,
++        snapshot: &Snapshot,
++        mission: &Mission,
++        send_timeout: Duration,
++        chunk_timeout: Duration,
++        max_attempts: usize,
++        max_resumes: usize,
++        retry_base: Duration,
++    ) -> Result<ByteStream>
+     where
+         Snapshot: Key + Metadata,
+         Source: SourceStorage<Snapshot, TransferURL>,
+@@ -271,16 +325,60 @@ impl<Source> ByteStreamPipe<Source> {
+         let mut content_type: Option<String> = None;
+ 
+         let max_attempts = max_attempts.max(1);
+-        for attempt in 1..=max_attempts {
+-            if need_refresh_url {
+-                transfer_url = self.source.get_object(snapshot, mission).await?;
+-                need_refresh_url = false;
+-            }
++        let mut consecutive_failures: usize = 0;
++        let mut resumes_used: usize = 0;
+ 
++        loop {
+             let resuming = total_bytes > 0
+                 && accept_ranges
+                 && expected_length.is_some_and(|len| total_bytes < len);
+ 
++            if resuming
++                && !need_refresh_url
++                && is_signed_url_expiring(&transfer_url.0, Utc::now(), SIGNED_URL_REFRESH_MARGIN)
++            {
++                debug!(
++                    logger,
++                    "proactively refreshing expiring signed URL for {} at {}/{:?} bytes",
++                    snapshot.key(),
++                    total_bytes,
++                    expected_length
++                );
++                need_refresh_url = true;
++            }
++
++            let mut url_refreshed_this_iter = false;
++            if need_refresh_url {
++                match self.source.get_object(snapshot, mission).await {
++                    Ok(fresh_url) => {
++                        transfer_url = fresh_url;
++                        need_refresh_url = false;
++                        url_refreshed_this_iter = true;
++                    }
++                    Err(err)
++                        if consecutive_failures + 1 < max_attempts
++                            && is_retryable_source_refresh_error(&err) =>
++                    {
++                        consecutive_failures += 1;
++                        let delay = retry_delay(retry_base, consecutive_failures);
++                        warn!(
++                            logger,
++                            "transient error refreshing source URL for {} at {} bytes (failure {}/{}): {:?}; retrying in {:?}",
++                            snapshot.key(),
++                            total_bytes,
++                            consecutive_failures,
++                            max_attempts,
++                            err,
++                            delay
++                        );
++                        tokio::time::sleep(delay).await;
++                        continue;
++                    }
++                    Err(err) => return Err(err),
++                }
++            }
++
++            let prev_high_water = total_bytes;
+             if !resuming && total_bytes > 0 {
+                 f.flush().await?;
+                 f.get_mut().set_len(0).await?;
+@@ -298,14 +396,18 @@ impl<Source> ByteStreamPipe<Source> {
+ 
+             let response = match req.send().timeout(send_timeout).await.into_result() {
+                 Ok(resp) => resp,
+-                Err(err) if attempt < max_attempts && is_retryable_download_error(&err) => {
+-                    let delay = retry_delay(retry_base, attempt);
++                Err(err)
++                    if consecutive_failures + 1 < max_attempts
++                        && is_retryable_download_error(&err) =>
++                {
++                    consecutive_failures += 1;
++                    let delay = retry_delay(retry_base, consecutive_failures);
+                     warn!(
+                         logger,
+-                        "transient request error downloading {} at {} bytes (attempt {}/{}): {:?}; retrying in {:?}",
++                        "transient request error downloading {} at {} bytes (failure {}/{}): {:?}; retrying in {:?}",
+                         snapshot.key(),
+                         total_bytes,
+-                        attempt,
++                        consecutive_failures,
+                         max_attempts,
+                         err,
+                         delay
+@@ -332,14 +434,15 @@ impl<Source> ByteStreamPipe<Source> {
+                                 || total == expected_length)
+                 );
+                 if !range_valid {
+-                    if attempt < max_attempts {
+-                        let delay = retry_delay(retry_base, attempt);
++                    if consecutive_failures + 1 < max_attempts {
++                        consecutive_failures += 1;
++                        let delay = retry_delay(retry_base, consecutive_failures);
+                         warn!(
+                             logger,
+-                            "unexpected Content-Range resuming {} at {} bytes (attempt {}/{}); restarting from 0 in {:?}",
++                            "unexpected Content-Range resuming {} at {} bytes (failure {}/{}); restarting from 0 in {:?}",
+                             snapshot.key(),
+                             total_bytes,
+-                            attempt,
++                            consecutive_failures,
+                             max_attempts,
+                             delay
+                         );
+@@ -414,14 +517,15 @@ impl<Source> ByteStreamPipe<Source> {
+ 
+                 debug!(logger, "download: {} {:?}", transfer_url.0, expected_length);
+             } else if resuming && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+-                if attempt < max_attempts {
+-                    let delay = retry_delay(retry_base, attempt);
++                if consecutive_failures + 1 < max_attempts {
++                    consecutive_failures += 1;
++                    let delay = retry_delay(retry_base, consecutive_failures);
+                     warn!(
+                         logger,
+-                        "HTTP 416 resuming {} at {} bytes (attempt {}/{}); restarting from 0 in {:?}",
++                        "HTTP 416 resuming {} at {} bytes (failure {}/{}); restarting from 0 in {:?}",
+                         snapshot.key(),
+                         total_bytes,
+-                        attempt,
++                        consecutive_failures,
+                         max_attempts,
+                         delay
+                     );
+@@ -442,32 +546,35 @@ impl<Source> ByteStreamPipe<Source> {
+                     reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                 )
+             {
+-                if attempt < max_attempts {
+-                    let delay = retry_delay(retry_base, attempt);
++                if !url_refreshed_this_iter && resumes_used < max_resumes {
++                    resumes_used += 1;
+                     warn!(
+                         logger,
+-                        "HTTP {} resuming {} at {} bytes (attempt {}/{}); refreshing source URL in {:?}",
++                        "HTTP {} resuming {} at {} bytes (resume {}/{}); refreshing source URL in {:?}",
+                         status,
+                         snapshot.key(),
+                         total_bytes,
+-                        attempt,
+-                        max_attempts,
+-                        delay
++                        resumes_used,
++                        max_resumes,
++                        retry_base
+                     );
+                     need_refresh_url = true;
+-                    tokio::time::sleep(delay).await;
++                    tokio::time::sleep(retry_base).await;
+                     continue;
+                 }
+                 return Err(Error::HTTPError(status));
+-            } else if is_retryable_download_status(status) && attempt < max_attempts {
+-                let delay = retry_delay(retry_base, attempt);
++            } else if is_retryable_download_status(status)
++                && consecutive_failures + 1 < max_attempts
++            {
++                consecutive_failures += 1;
++                let delay = retry_delay(retry_base, consecutive_failures);
+                 warn!(
+                     logger,
+-                    "transient HTTP {} downloading {} at {} bytes (attempt {}/{}); retrying in {:?}",
++                    "transient HTTP {} downloading {} at {} bytes (failure {}/{}); retrying in {:?}",
+                     status,
+                     snapshot.key(),
+                     total_bytes,
+-                    attempt,
++                    consecutive_failures,
+                     max_attempts,
+                     delay
+                 );
+@@ -498,22 +605,57 @@ impl<Source> ByteStreamPipe<Source> {
+             }
+             f.flush().await?;
+ 
++            let made_resumable_progress = total_bytes > prev_high_water
++                && accept_ranges
++                && expected_length.is_some_and(|len| total_bytes < len);
++
+             if let Some(err) = stream_err {
+-                if attempt < max_attempts && is_retryable_download_error(&err) {
+-                    let delay = retry_delay(retry_base, attempt);
+-                    warn!(
+-                        logger,
+-                        "transient body error downloading {} at {}/{:?} bytes (attempt {}/{}): {:?}; retrying in {:?}",
+-                        snapshot.key(),
+-                        total_bytes,
+-                        expected_length,
+-                        attempt,
+-                        max_attempts,
+-                        err,
+-                        delay
+-                    );
+-                    tokio::time::sleep(delay).await;
+-                    continue;
++                if is_retryable_download_error(&err) {
++                    if made_resumable_progress {
++                        if resumes_used < max_resumes {
++                            resumes_used += 1;
++                            consecutive_failures = 0;
++                            if is_signed_url_expiring(
++                                &transfer_url.0,
++                                Utc::now(),
++                                SIGNED_URL_REFRESH_MARGIN,
++                            ) {
++                                need_refresh_url = true;
++                            }
++                            warn!(
++                                logger,
++                                "transient body error downloading {} at {}/{:?} bytes (+{} bytes, resume {}/{}): {:?}; retrying in {:?}",
++                                snapshot.key(),
++                                total_bytes,
++                                expected_length,
++                                total_bytes - prev_high_water,
++                                resumes_used,
++                                max_resumes,
++                                err,
++                                retry_base
++                            );
++                            tokio::time::sleep(retry_base).await;
++                            continue;
++                        }
++                        return Err(err);
++                    }
++                    if consecutive_failures + 1 < max_attempts {
++                        consecutive_failures += 1;
++                        let delay = retry_delay(retry_base, consecutive_failures);
++                        warn!(
++                            logger,
++                            "transient body error downloading {} at {}/{:?} bytes (failure {}/{}): {:?}; retrying in {:?}",
++                            snapshot.key(),
++                            total_bytes,
++                            expected_length,
++                            consecutive_failures,
++                            max_attempts,
++                            err,
++                            delay
++                        );
++                        tokio::time::sleep(delay).await;
++                        continue;
++                    }
+                 }
+                 return Err(err);
+             }
+@@ -521,15 +663,41 @@ impl<Source> ByteStreamPipe<Source> {
+             if let Some(expected) = expected_length
+                 && total_bytes != expected
+             {
+-                if attempt < max_attempts {
+-                    let delay = retry_delay(retry_base, attempt);
++                if total_bytes < expected && made_resumable_progress {
++                    if resumes_used < max_resumes {
++                        resumes_used += 1;
++                        consecutive_failures = 0;
++                        if is_signed_url_expiring(
++                            &transfer_url.0,
++                            Utc::now(),
++                            SIGNED_URL_REFRESH_MARGIN,
++                        ) {
++                            need_refresh_url = true;
++                        }
++                        warn!(
++                            logger,
++                            "content length mismatch downloading {} ({}/{}) (+{} bytes, resume {}/{}); resuming in {:?}",
++                            snapshot.key(),
++                            total_bytes,
++                            expected,
++                            total_bytes - prev_high_water,
++                            resumes_used,
++                            max_resumes,
++                            retry_base
++                        );
++                        tokio::time::sleep(retry_base).await;
++                        continue;
++                    }
++                } else if consecutive_failures + 1 < max_attempts {
++                    consecutive_failures += 1;
++                    let delay = retry_delay(retry_base, consecutive_failures);
+                     warn!(
+                         logger,
+-                        "content length mismatch downloading {} ({}/{}) (attempt {}/{}); retrying in {:?}",
++                        "content length mismatch downloading {} ({}/{}) (failure {}/{}); retrying in {:?}",
+                         snapshot.key(),
+                         total_bytes,
+                         expected,
+-                        attempt,
++                        consecutive_failures,
+                         max_attempts,
+                         delay
+                     );
+@@ -568,8 +736,6 @@ impl<Source> ByteStreamPipe<Source> {
+                 content_type,
+             });
+         }
+-
+-        unreachable!("download retry loop always returns on final attempt")
+     }
+ }
+ 
+@@ -1051,4 +1217,318 @@ mod tests {
+         server.await.unwrap();
+         let _ = std::fs::remove_dir_all(dir);
+     }
++
++    #[test]
++    fn parses_and_checks_azure_sas_expiry() {
++        let now = DateTime::parse_from_rfc3339("2026-12-08T16:04:40Z")
++            .unwrap()
++            .with_timezone(&Utc);
++        let expiring_url = "https://pkg-containers.githubusercontent.com/ghcrblobs03/blobs/sha256:abc?se=2026-12-08T16%3A05%3A00Z&sig=xyz";
++        let fresh_url = "https://pkg-containers.githubusercontent.com/ghcrblobs03/blobs/sha256:abc?se=2026-12-08T16%3A10%3A00Z&sig=xyz";
++        let plain_url = "https://example.com/archive.tar.gz";
++
++        assert!(is_signed_url_expiring(
++            expiring_url,
++            now,
++            Duration::from_secs(30)
++        ));
++        assert!(!is_signed_url_expiring(
++            expiring_url,
++            now,
++            Duration::from_secs(10)
++        ));
++        assert!(!is_signed_url_expiring(
++            fresh_url,
++            now,
++            Duration::from_secs(30)
++        ));
++        assert!(!is_signed_url_expiring(
++            plain_url,
++            now,
++            Duration::from_secs(30)
++        ));
++    }
++
++    #[tokio::test]
++    async fn proactively_refreshes_expired_sas_url_across_many_resumes() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let full_body = b"0123456789abcdefghijklmno"; // 25 bytes across 5 chunks of 5 bytes
++
++        let server = tokio::spawn(async move {
++            for idx in 0..5usize {
++                let (mut socket, _) = listener.accept().await.unwrap();
++                let req = read_http_request(&mut socket).await;
++                let expected_prefix = format!("GET /sas-v{}?", idx + 1);
++                assert!(
++                    req.starts_with(&expected_prefix),
++                    "expected proactive refresh to {expected_prefix}, got: {req}"
++                );
++                let start = idx * 5;
++                let chunk = &full_body[start..start + 5];
++                if idx == 0 {
++                    assert!(!req.to_ascii_lowercase().contains("\r\nrange:"));
++                    let hdr = format!(
++                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n",
++                        full_body.len()
++                    );
++                    socket.write_all(hdr.as_bytes()).await.unwrap();
++                } else {
++                    assert!(
++                        req.to_ascii_lowercase()
++                            .contains(&format!("\r\nrange: bytes={start}-\r\n")),
++                        "expected Range bytes={start}- in: {req}"
++                    );
++                    let hdr = format!(
++                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                        start,
++                        full_body.len() - 1,
++                        full_body.len(),
++                        full_body.len() - start
++                    );
++                    socket.write_all(hdr.as_bytes()).await.unwrap();
++                }
++                socket.write_all(chunk).await.unwrap();
++                drop(socket);
++            }
++        });
++
++        let dir = make_temp_dir("sas-proactive");
++        let calls = Arc::new(AtomicUsize::new(0));
++        // Each URL carries an already-expired `se=` timestamp so every resume proactively refreshes
++        // without hitting a wasted 403 round-trip, spanning 5 windows (> max_attempts=4).
++        let urls = (1..=5)
++            .map(|i| format!("http://{addr}/sas-v{i}?se=2020-01-01T00%3A00%3A00Z"))
++            .collect();
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls,
++                calls: Arc::clone(&calls),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("joern.bottle.tar.gz".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(5),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, full_body.len() as u64);
++        assert_eq!(read_stream_bytes(stream).await, full_body);
++        assert_eq!(calls.load(Ordering::SeqCst), 5);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn refreshes_opaque_signed_url_on_403_across_more_than_max_attempts_resumes() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let full_body = b"aaaaabbbbbcccccdddddeeeee"; // 25 bytes across 5 windows
++
++        let server = tokio::spawn(async move {
++            for idx in 0..5usize {
++                if idx > 0 {
++                    // First resume attempt on stale opaque URL gets 403.
++                    let (mut socket, _) = listener.accept().await.unwrap();
++                    let req = read_http_request(&mut socket).await;
++                    assert!(req.starts_with(&format!("GET /tok-v{idx} ")));
++                    socket
++                        .write_all(
++                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                        )
++                        .await
++                        .unwrap();
++                }
++
++                let (mut socket, _) = listener.accept().await.unwrap();
++                let req = read_http_request(&mut socket).await;
++                assert!(req.starts_with(&format!("GET /tok-v{} ", idx + 1)));
++                let start = idx * 5;
++                let chunk = &full_body[start..start + 5];
++                if idx == 0 {
++                    let hdr = format!(
++                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n",
++                        full_body.len()
++                    );
++                    socket.write_all(hdr.as_bytes()).await.unwrap();
++                } else {
++                    let hdr = format!(
++                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                        start,
++                        full_body.len() - 1,
++                        full_body.len(),
++                        full_body.len() - start
++                    );
++                    socket.write_all(hdr.as_bytes()).await.unwrap();
++                }
++                socket.write_all(chunk).await.unwrap();
++                drop(socket);
++            }
++        });
++
++        let dir = make_temp_dir("opaque-403-many");
++        let calls = Arc::new(AtomicUsize::new(0));
++        let urls = (1..=5).map(|i| format!("http://{addr}/tok-v{i}")).collect();
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls,
++                calls: Arc::clone(&calls),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let stream = pipe
++            .download_with_policy(
++                &SnapshotPath::new("joern.bottle.tar.gz".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(5),
++            )
++            .await
++            .unwrap();
++        assert_eq!(stream.length, full_body.len() as u64);
++        assert_eq!(read_stream_bytes(stream).await, full_body);
++        assert_eq!(calls.load(Ordering::SeqCst), 5);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn fails_fast_when_freshly_refreshed_url_returns_403() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            // Attempt 1 on /v1: partial body then drop.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let _ = read_http_request(&mut socket).await;
++            socket
++                .write_all(
++                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n01234",
++                )
++                .await
++                .unwrap();
++            drop(socket);
++
++            // Attempt 2 on /v1: 403 triggers refresh to /v2.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req2 = read_http_request(&mut socket).await;
++            assert!(req2.starts_with("GET /v1 "));
++            socket
++                .write_all(
++                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++
++            // Attempt 3 on freshly refreshed /v2: still 403 -> must fail immediately.
++            let (mut socket, _) = listener.accept().await.unwrap();
++            let req3 = read_http_request(&mut socket).await;
++            assert!(req3.starts_with("GET /v2 "));
++            socket
++                .write_all(
++                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
++                )
++                .await
++                .unwrap();
++        });
++
++        let dir = make_temp_dir("fresh-403-fail-fast");
++        let calls = Arc::new(AtomicUsize::new(0));
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/v1"), format!("http://{addr}/v2")],
++                calls: Arc::clone(&calls),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let err = match pipe
++            .download_with_policy(
++                &SnapshotPath::new("bottle.tar.gz".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                Duration::from_millis(5),
++            )
++            .await
++        {
++            Ok(_) => panic!("expected 403 error after fresh URL also returned 403"),
++            Err(err) => err,
++        };
++        assert!(matches!(err, Error::HTTPError(reqwest::StatusCode::FORBIDDEN)));
++        assert_eq!(calls.load(Ordering::SeqCst), 2);
++        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[tokio::test]
++    async fn stops_when_max_resumes_exhausted() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            // Initial request + 2 resumes (each advancing 2 bytes of a 20-byte file) -> stops after max_resumes=2.
++            for idx in 0..3usize {
++                let (mut socket, _) = listener.accept().await.unwrap();
++                let _ = read_http_request(&mut socket).await;
++                let start = idx * 2;
++                let hdr = if idx == 0 {
++                    "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nAccept-Ranges: bytes\r\nLast-Modified: Thu, 03 Dec 2026 06:57:13 GMT\r\nConnection: close\r\n\r\n".to_string()
++                } else {
++                    format!(
++                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-19/20\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                        20 - start
++                    )
++                };
++                socket.write_all(hdr.as_bytes()).await.unwrap();
++                socket.write_all(b"ab").await.unwrap();
++                drop(socket);
++            }
++        });
++
++        let dir = make_temp_dir("max-resumes");
++        let pipe = ByteStreamPipe::new(
++            StaticUrlSource {
++                urls: vec![format!("http://{addr}/slow")],
++                calls: Arc::new(AtomicUsize::new(0)),
++            },
++            dir.to_string_lossy().into_owned(),
++            false,
++        );
++
++        let err = match pipe
++            .download_with_resume_policy(
++                &SnapshotPath::new("slow.tar.gz".to_string()),
++                &test_mission(),
++                Duration::from_secs(2),
++                Duration::from_secs(2),
++                4,
++                2,
++                Duration::from_millis(5),
++            )
++            .await
++        {
++            Ok(_) => panic!("expected error when max_resumes exhausted"),
++            Err(err) => err,
++        };
++        assert!(matches!(err, Error::Reqwest(_) | Error::PipeError(_)));
++        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
++        server.await.unwrap();
++        let _ = std::fs::remove_dir_all(dir);
++    }
+ }

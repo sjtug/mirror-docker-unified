@@ -1,15 +1,16 @@
-BASES = {
-    "siyuan": ["mirror.sjtu.edu.cn"],
-    "zhiyuan": ["mirrors.sjtug.sjtu.edu.cn"],
-    "local": [":80"],
-}
-
-SISYPHUS_ADDR = "sisyphus:7001"
-FRONTEND_DIR = "/dists"
+FRONTEND_ADDR = "frontend:3000"
+SISYPHUS_ADDR = "172.31.0.1:7001"
 NODE_EXPORTER_ADDR = "172.31.0.1:9100"
 CADVISOR_ADDR = "cadvisor:8080"
 MIRROR_INTEL_ADDR = "mirror-intel:8000"
-SISYPHUS_EXPORTER_ADDR = "sisyphus:8081"
+SISYPHUS_EXPORTER_ADDR = "172.31.0.1:8081"
+VECTOR_ADDR = "vector:9598"
 RSYNC_GATEWAY_ADDR = "rsync-gateway:8000"
+GIT_BACKEND_ADDR = "git-backend"
 YADEX_ADDR = "yadex:8880"
 DEFAULT_BROWSE_FILE_LIMIT = 1000
+
+DEFAULT_MIRRORZ_DIR = "/var/www/mirrorz"
+DEFAULT_WELL_KNOWN_DIR = "/var/www/.well-known"
+DEFAULT_ACCESS_LOG_PATH = "/var/log/caddy/mirrorz/access.log"
+DEFAULT_ADMIN_ADDR = "127.0.0.1:2019"

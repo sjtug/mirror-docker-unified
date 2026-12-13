@@ -22,7 +22,7 @@
   - Rewrite `caddy-waf` from scratch as a fresh Go v2 module (`github.com/sjtug/caddy-waf/v2`, dropping the `fabriziosalmi/caddy-waf` replace shim) uniting the lean request-only `waf` engine, BanDream MMDB lookup, and migrated `bandwidth_quota` onto a single shared Caddy App with hot-reloadable IP lists, zero `ResponseWriter` wrapping on `waf` (restoring `sendfile`), native Prometheus metrics, and decision-only event logging.
   - Migrate WAF rules from legacy `crawler-policy.json` / `general-policy.json` to a cleaner request-rule schema (YAML/JSON).
   - Deploy BanDream MMDB sync (`ban-dream-mmdb.{service,timer}`) across `mirror-siyuan`, `mirror-zhiyuan`, and `mirror-ftp`, starting in `monitor` (shadow-log) mode before switching to `enforce`.
-  - `mirror-ftp`: provision the same NJU mTLS credentials (`/etc/mirrorz/vector/tls`), enable central `mirrorz-log` Vector forwarding (`requireCentralForwarding = true`), and enable `ban-dream-mmdb.{service,timer}`.
+  - `mirror-ftp`: provision the same mTLS credentials (`/etc/mirrorz/vector/tls`), enable central `mirrorz-log` Vector forwarding (`requireCentralForwarding = true`), and enable `ban-dream-mmdb.{service,timer}`.
   - `cerberus` ladder challenge difficulty (follow-up requiring `sjtug/cerberus` source changes): `cerberus` currently supports only a single global `difficulty`. Add per-route or request-var-driven difficulty support in `sjtug/cerberus` so selected BanDream `mirrorz.*` reason prefixes and/or `bandwidth_quota` ladder tiers can map to stepped PoW challenge difficulties via Caddyfile `vars` matchers.
 
 - `mirror-intel`/`rsync-gateway`: observability for download bytes (may be hard to estimate in case of redir), etc.

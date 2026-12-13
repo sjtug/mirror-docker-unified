@@ -21,45 +21,42 @@ def _load_gateway_gen_module():
     return module
 
 
-def test_extract_endpoints_resolved_toml_preserves_serve_vs_sync():
+def test_extract_endpoints_prefers_serve_bucket_over_default():
     gateway_gen = _load_gateway_gen_module()
     cfg = {
         "repos": [
-            # serve.s3_bucket wins over sync.env.s3_bucket
             {
-                "name": "serve-wins",
-                "sync": {"env": {"s3_bucket": "sync-bucket"}},
-                "serve": {"mode": "rsync_gateway", "s3_bucket": "serve-bucket"},
+                "name": "override-bucket",
+                "sync": {"env": {}},
+                "serve": {"mode": "rsync_gateway", "s3_bucket": "custom-bucket"},
             },
-            # fallback to sync.env.s3_bucket when serve.s3_bucket is None
             {
-                "name": "sync-fallback",
-                "sync": {"env": {"s3_bucket": "sync-only-bucket"}},
+                "name": "uses-default",
+                "sync": {"env": {}},
                 "serve": {"mode": "rsync_gateway", "s3_bucket": None},
             },
-            # non-gateway repo ignored even if sync.env has s3_bucket
             {
                 "name": "not-gateway",
-                "sync": {"env": {"s3_bucket": "ignored-bucket"}},
+                "sync": {"env": {}},
                 "serve": {"mode": "default", "s3_bucket": None},
             },
         ]
     }
-    endpoints = gateway_gen.extract_endpoints(cfg)
-    assert list(endpoints.keys()) == ["serve-wins", "sync-fallback"]
-    assert endpoints["serve-wins"] == {
-        "namespace": "serve-wins",
-        "s3_bucket": "serve-bucket",
-        "s3_prefix": "rsync/serve-wins",
+    endpoints = gateway_gen.extract_endpoints(cfg, default_s3_bucket="host-bucket")
+    assert list(endpoints.keys()) == ["override-bucket", "uses-default"]
+    assert endpoints["override-bucket"] == {
+        "namespace": "override-bucket",
+        "s3_bucket": "custom-bucket",
+        "s3_prefix": "rsync/override-bucket",
     }
-    assert endpoints["sync-fallback"] == {
-        "namespace": "sync-fallback",
-        "s3_bucket": "sync-only-bucket",
-        "s3_prefix": "rsync/sync-fallback",
+    assert endpoints["uses-default"] == {
+        "namespace": "uses-default",
+        "s3_bucket": "host-bucket",
+        "s3_prefix": "rsync/uses-default",
     }
 
 
-def test_extract_endpoints_resolved_toml_missing_s3_bucket_raises():
+def test_extract_endpoints_missing_s3_bucket_raises():
     gateway_gen = _load_gateway_gen_module()
     cfg = {
         "repos": [
@@ -77,26 +74,27 @@ def test_extract_endpoints_resolved_toml_missing_s3_bucket_raises():
 def test_run_spec_with_live_sisyphus_schema_extension(tmp_path: Path):
     gateway_gen = _load_gateway_gen_module()
 
-    toml_path = tmp_path / "config.toml"
-    toml_path.write_text(
+    templates_path = tmp_path / "templates.kdl"
+    templates_path.write_text(
         """
-[defaults.sync]
-type = "shell_script"
-script = "/worker-script/rsync.sh"
-interval = "1h"
+template "rsync-s3" {
+    param "interval"
+    param "source"
+    sync script="/opt/mirror-workers/bin/rsync-fetcher" \\
+         interval="{interval}" source="{source}"
+    serve rsync-gateway
+}
+""",
+        encoding="utf-8",
+    )
 
-[presets.serve.gw]
-mode = "rsync_gateway"
-s3_bucket = "preset-bucket"
-
-[repos.from-preset.serve]
-presets = ["gw"]
-
-[repos.from-sync-env.sync.env]
-s3_bucket = "env-bucket"
-
-[repos.from-sync-env.serve]
-mode = "rsync_gateway"
+    kdl_path = tmp_path / "config.kdl"
+    kdl_path.write_text(
+        """
+(rsync-s3)repo "from-default" interval="1h" source="rsync://example.org/a/"
+(rsync-s3)repo "from-override" interval="1h" source="rsync://example.org/b/" {
+    serve s3-bucket="override-bucket"
+}
 """,
         encoding="utf-8",
     )
@@ -105,10 +103,12 @@ mode = "rsync_gateway"
     spec_path.write_text(
         json.dumps(
             {
-                "input": str(toml_path),
+                "templates": str(templates_path),
+                "input": str(kdl_path),
+                "default_s3_bucket": "host-bucket",
                 "bind": ["0.0.0.0:8000"],
                 "s3_url": "https://s3.example.org",
-                "s3_region": "sjtug",
+                "s3_region": "jCloud S3",
                 "database_url": "postgres://user@db/db",
                 "log": {"format": "json"},
                 "extra_endpoints": {
@@ -119,24 +119,26 @@ mode = "rsync_gateway"
                     }
                 },
             }
-        )
+        ),
+        encoding="utf-8",
     )
     gateway_gen.run_spec(str(spec_path), str(out_path))
     rendered = toml.loads(out_path.read_text(encoding="utf-8"))
+    assert rendered["s3_region"] == "jCloud S3"
     assert rendered["endpoints"] == {
         "extra": {
             "namespace": "extra",
             "s3_bucket": "extra-bucket",
             "s3_prefix": "rsync/extra",
         },
-        "from-preset": {
-            "namespace": "from-preset",
-            "s3_bucket": "preset-bucket",
-            "s3_prefix": "rsync/from-preset",
+        "from-default": {
+            "namespace": "from-default",
+            "s3_bucket": "host-bucket",
+            "s3_prefix": "rsync/from-default",
         },
-        "from-sync-env": {
-            "namespace": "from-sync-env",
-            "s3_bucket": "env-bucket",
-            "s3_prefix": "rsync/from-sync-env",
+        "from-override": {
+            "namespace": "from-override",
+            "s3_bucket": "override-bucket",
+            "s3_prefix": "rsync/from-override",
         },
     }

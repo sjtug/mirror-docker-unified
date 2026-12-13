@@ -67,6 +67,11 @@ in
       enable = lib.mkEnableOption "PostgreSQL backing store container" // {
         default = true;
       };
+      image = lib.mkOption {
+        type = lib.types.str;
+        default = "docker.io/postgres:15-alpine";
+        description = "OCI container image used for the PostgreSQL backing store.";
+      };
       configFile = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
@@ -74,9 +79,14 @@ in
       };
       dataDir = lib.mkOption {
         type = lib.types.str;
-        default = "${cfg.storage.hostDir}/postgres-data";
-        defaultText = lib.literalExpression ''"''${config.mirror.storage.hostDir}/postgres-data"'';
+        default = "${cfg.dataDir}/postgres-data";
+        defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/postgres-data"'';
         description = "Host path for PostgreSQL data directory.";
+      };
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Host path to PostgreSQL environment file (required when postgres.enable is true).";
       };
       memoryMax = lib.mkOption {
         type = lib.types.str;
@@ -113,6 +123,10 @@ in
         assertion = !cfg.postgres.enable || cfg.postgres.configFile != null;
         message = "mirror.postgres.configFile must be set when mirror.postgres.enable is true.";
       }
+      {
+        assertion = !cfg.postgres.enable || cfg.postgres.environmentFile != null;
+        message = "mirror.postgres.environmentFile must be set when mirror.postgres.enable is true.";
+      }
     ];
 
     systemd.tmpfiles.rules = lib.optionals cfg.postgres.enable [
@@ -122,17 +136,17 @@ in
 
     virtualisation.quadlet.containers =
       lib.optionalAttrs cfg.postgres.enable {
-        postgres = {
-          unitConfig = {
-            After = [ "sops-install-secrets.service" ] ++ lib.optional mihomoCfg.enable "mihomo.service";
-            Wants = [ "sops-install-secrets.service" ] ++ lib.optional mihomoCfg.enable "mihomo.service";
+        postgres = quadletLib.withPullProxy mihomoCfg {
+          unitConfig = lib.optionalAttrs (config.runtimeFiles.readyUnits != [ ]) {
+            After = config.runtimeFiles.readyUnits;
+            Wants = config.runtimeFiles.readyUnits;
           };
           containerConfig = {
             ContainerName = "${cfg.site}-postgres";
-            Image = "docker.io/photonquantum/postgres-rsync-sjtug:latest";
+            Image = cfg.postgres.image;
             Network = [ nets.postgres-net.ref ];
             NetworkAlias = [ "postgres" ];
-            EnvironmentFile = [ config.sops.secrets."mirror/pg.env".path ];
+            EnvironmentFile = [ cfg.postgres.environmentFile ];
             Volume = [
               "${cfg.postgres.configFile}:/etc/postgresql/postgresql.conf:ro"
               "${cfg.postgres.dataDir}:/var/lib/postgresql/data"
@@ -140,13 +154,11 @@ in
             ShmSize = "5g";
             Ulimit = quadletLib.defaultUlimits;
             LogDriver = "journald";
-          }
-          // quadletLib.mkPullProxyArgs mihomoCfg;
+          };
           serviceConfig = {
             Restart = "always";
           }
-          // quadletLib.mkMemLimits { memoryMax = cfg.postgres.memoryMax; }
-          // quadletLib.mkPullProxyEnv mihomoCfg;
+          // quadletLib.mkMemLimits { memoryMax = cfg.postgres.memoryMax; };
         };
       }
       // {

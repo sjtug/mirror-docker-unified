@@ -1,5 +1,5 @@
 # Native systemd Vector log shipper forwarding mirror service journald logs,
-# Caddy WAF logs, and Caddy HTTP access logs directly to g-storage over mTLS.
+# Caddy WAF logs, and Caddy HTTP access logs directly to the central monitoring receiver over mTLS.
 #
 # Replaces legacy `logspout` + `podman.socket` and the broken `xray` tunnel.
 {
@@ -12,7 +12,7 @@ let
   cfg = config.mirror;
   lsCfg = cfg.logShipper;
 
-  quadletUnits = lib.mapAttrsToList (name: _: "${name}.service") (
+  quadletUnits = lib.mapAttrsToList (_: c: c.serviceName) (
     lib.filterAttrs (_: c: c.shipLogs) config.virtualisation.quadlet.containers
   );
 
@@ -25,22 +25,30 @@ let
   );
 
   mkShipperConfigJson =
-    address:
+    {
+      address,
+      serverName ? lsCfg.serverName,
+      dataDir ? lsCfg.dataDir,
+      journalctlPath ? lsCfg.journalctlPath,
+      caFile,
+      crtFile,
+      keyFile,
+    }:
     builtins.toJSON {
-      data_dir = lsCfg.dataDir;
+      data_dir = dataDir;
       timezone = "UTC";
 
       sources = {
         journald = {
           type = "journald";
-          journalctl_path = lsCfg.journalctlPath;
+          journalctl_path = journalctlPath;
           since_now = true;
           include_units = journaldUnits;
         };
 
         sisyphus_sync_journald = {
           type = "journald";
-          journalctl_path = lsCfg.journalctlPath;
+          journalctl_path = journalctlPath;
           since_now = true;
           include_matches = {
             _SYSTEMD_SLICE = [ cfg.sisyphus.syncSlice ];
@@ -49,7 +57,7 @@ let
 
         caddy_waf = {
           type = "file";
-          include = [ "${cfg.dataDir}/caddy/log/waf/*.log" ];
+          include = [ cfg.caddy.wafLogHostGlob ];
           read_from = "beginning";
           max_line_bytes = 262144;
           glob_minimum_cooldown_ms = 1000;
@@ -57,7 +65,7 @@ let
 
         caddy_access = {
           type = "file";
-          include = [ "${cfg.dataDir}/caddy/log/mirrorz/access*.log" ];
+          include = [ cfg.caddy.accessLogHostGlob ];
           read_from = "end";
           max_line_bytes = 262144;
           glob_minimum_cooldown_ms = 1000;
@@ -99,7 +107,7 @@ let
             . = {
               "timestamp": ts,
               "message": msg,
-              "host": "mirror-${cfg.site}",
+              "host": "${cfg.hostLabel}",
               "job": job,
               "service": service,
               "unit": unit,
@@ -153,7 +161,7 @@ let
             . = {
               "timestamp": ts,
               "message": raw_msg,
-              "host": "mirror-${cfg.site}",
+              "host": "${cfg.hostLabel}",
               "job": "mirror-services",
               "service": "sisyphus-sync",
               "worker": worker,
@@ -189,7 +197,7 @@ let
             . = {
               "timestamp": ts,
               "message": raw,
-              "host": "mirror-${cfg.site}",
+              "host": "${cfg.hostLabel}",
               "job": "caddy-waf",
               "service": "caddy-waf",
               "level": level,
@@ -220,7 +228,7 @@ let
             . = {
               "timestamp": ts,
               "message": raw,
-              "host": "mirror-${cfg.site}",
+              "host": "${cfg.hostLabel}",
               "job": "caddy-access",
               "service": "caddy",
               "level": level,
@@ -256,26 +264,33 @@ let
             };
         tls = {
           enabled = true;
-          ca_file = config.sops.secrets."log-tls/ca.crt".path;
-          crt_file = config.sops.secrets."log-tls/client.crt".path;
-          key_file = config.sops.secrets."log-tls/client.key".path;
-          server_name = lsCfg.serverName;
+          ca_file = caFile;
+          crt_file = crtFile;
+          key_file = keyFile;
+          server_name = serverName;
           verify_certificate = true;
           verify_hostname = true;
         };
       };
     };
 
-  validationConfig = pkgs.writeText "mirror-log-shipper-${cfg.site}-check.yaml" (
-    mkShipperConfigJson "https://127.0.0.1:5105"
-  );
+  dummyTlsFixture = pkgs.writeText "mirror-log-shipper-dummy-tls.pem" "dummy\n";
+
+  validationConfig = pkgs.writeText "mirror-log-shipper-${cfg.site}-check.json" (mkShipperConfigJson {
+    address = "https://127.0.0.1:5105";
+    dataDir = "/tmp";
+    journalctlPath = pkgs.runtimeShell;
+    caFile = "${dummyTlsFixture}";
+    crtFile = "${dummyTlsFixture}";
+    keyFile = "${dummyTlsFixture}";
+  });
 in
 {
   options.mirror.logShipper = {
     enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Enable native Vector log shipping (journald, Caddy WAF, Caddy access) to g-storage over mTLS.";
+      description = "Enable native Vector log shipping (journald, Caddy WAF, Caddy access) to the central monitoring receiver over mTLS.";
     };
 
     package = lib.mkOption {
@@ -300,8 +315,8 @@ in
 
     serverName = lib.mkOption {
       type = lib.types.str;
-      default = "g-storage.internal";
-      description = "TLS server name (SAN) verified against g-storage's mTLS certificate.";
+      default = "monitor.internal";
+      description = "TLS server name (SAN) verified against the central log receiver's mTLS certificate.";
     };
 
     bufferType = lib.mkOption {
@@ -310,7 +325,7 @@ in
         "disk"
       ];
       default = "memory";
-      description = "Vector buffer type for g-storage log shipping (`memory` avoids root-disk write amplification; `disk` persists across outages).";
+      description = "Vector buffer type for central log shipping (`memory` avoids root-disk write amplification; `disk` persists across outages).";
     };
 
     memoryBufferMaxEvents = lib.mkOption {
@@ -322,13 +337,26 @@ in
     diskBufferMaxBytes = lib.mkOption {
       type = lib.types.int;
       default = 2147483648;
-      description = "Maximum on-disk buffer size (bytes) for g-storage log shipping when `bufferType = \"disk\"` (default 2 GiB).";
+      description = "Maximum on-disk buffer size (bytes) for central log shipping when `bufferType = \"disk\"` (default 2 GiB).";
     };
 
     extraJournaldUnits = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Additional systemd units to collect from journald.";
+    };
+
+    configFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Runtime host path to the rendered Vector shipper config file.";
+    };
+
+    renderConfig = lib.mkOption {
+      type = lib.types.functionTo lib.types.str;
+      readOnly = true;
+      default = mkShipperConfigJson;
+      description = "Pure renderer producing mirror-log-shipper Vector JSON config for runtime template providers.";
     };
 
     generatedConfig = lib.mkOption {
@@ -340,32 +368,25 @@ in
   };
 
   config = lib.mkIf (cfg.enable && lsCfg.enable) {
-    sops.templates."mirror-log-shipper.yaml" = {
-      content = mkShipperConfigJson config.sops.placeholder."mirror/g-storage-vector-endpoint";
-      mode = "0400";
-      restartUnits = [ "mirror-log-shipper.service" ];
-    };
+    assertions = [
+      {
+        assertion = lsCfg.configFile != null;
+        message = "mirror.logShipper.configFile must be set when mirror.logShipper.enable is true.";
+      }
+    ];
 
     systemd.tmpfiles.rules = [
       "d ${lsCfg.dataDir} 0750 root root -"
     ];
 
     systemd.services.mirror-log-shipper = {
-      description = "Mirror log shipper to g-storage ClickHouse (Vector over mTLS)";
+      description = "Mirror log shipper to central ClickHouse (Vector over mTLS)";
       wantedBy = [ "system-manager.target" ];
-      after = [
-        "network-online.target"
-        "sops-install-secrets.service"
-      ];
-      wants = [
-        "network-online.target"
-        "sops-install-secrets.service"
-      ];
+      after = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
+      wants = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
       serviceConfig = {
         Type = "simple";
-        ExecStart = "${lib.getExe lsCfg.package} --config ${
-          config.sops.templates."mirror-log-shipper.yaml".path
-        }";
+        ExecStart = "${lib.getExe lsCfg.package} --config ${lsCfg.configFile}";
         Restart = "always";
         RestartSec = "5s";
         LimitNOFILE = 65536;

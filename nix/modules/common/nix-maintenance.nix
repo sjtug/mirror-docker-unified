@@ -5,7 +5,7 @@
 # Why a custom system-manager wrapper around upstream `nix/service-options.nix`
 # instead of `inputs.fast-nix-gc.nixosModules.default`:
 #   - Upstream `nix/module.nix` asserts `config.nix.enable` (which overwrites
-#     `/etc/nix/nix.conf`, incompatible with Determinate Nix on `mirror-ftp`)
+#     `/etc/nix/nix.conf`, incompatible with Determinate Nix hosts)
 #     and references NixOS-only `config.nix.{gc,optimise}.automatic`.
 #   - Importing upstream `nix/service-options.nix` preserves the exact upstream
 #     `services.fast-nix-gc` / `services.fast-nix-optimise` option schema while
@@ -67,11 +67,13 @@ let
     fi
   '';
 
+  metricsUnit = config.services.nixStoreMetrics.serviceName;
+
   refreshMetricsScript = pkgs.writeShellScript "nix-store-refresh-metrics" ''
     export PATH="/usr/bin:/bin:$PATH"
     if [ "''${SERVICE_RESULT:-success}" = "success" ] \
-      && systemctl cat nix-store-size-textfile.service >/dev/null 2>&1; then
-      systemctl start --no-block nix-store-size-textfile.service || true
+      && systemctl cat ${lib.escapeShellArg metricsUnit} >/dev/null 2>&1; then
+      systemctl start --no-block ${lib.escapeShellArg metricsUnit} || true
     fi
   '';
 in
@@ -253,7 +255,7 @@ in
         shipLogs = true;
         restartIfChanged = false;
         # Prefer the host's installed `nix` ahead of `pkgs.nix` so `nix config show`
-        # handles Determinate Nix keys on `mirror-ftp` without unknown-setting warnings.
+        # handles Determinate Nix keys without unknown-setting warnings.
         path = [
           "/nix/var/nix/profiles/default"
           pkgs.nix
@@ -261,11 +263,13 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = lib.escapeShellArgs cfgGc.argv;
-          ExecStopPost = "-${refreshMetricsScript}";
           TimeoutStartSec = "2h";
           Nice = 19;
           CPUSchedulingPolicy = "idle";
           IOSchedulingClass = "idle";
+        }
+        // lib.optionalAttrs config.services.nixStoreMetrics.enable {
+          ExecStopPost = "-${refreshMetricsScript}";
         };
       };
 
@@ -293,11 +297,13 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = lib.escapeShellArgs cfgOpt.argv;
-          ExecStopPost = "-${refreshMetricsScript}";
           TimeoutStartSec = "4h";
           Nice = 19;
           CPUSchedulingPolicy = "idle";
           IOSchedulingClass = "idle";
+        }
+        // lib.optionalAttrs config.services.nixStoreMetrics.enable {
+          ExecStopPost = "-${refreshMetricsScript}";
         };
       };
 

@@ -40,14 +40,17 @@ jobs:
           nix build --no-link --keep-going \
             .#systemConfigs.mirror-siyuan \
             .#systemConfigs.mirror-zhiyuan \
+            .#systemConfigs.mirror-ftp \
             .#systemConfigs.g-storage \
-            .#image-clash \
             .#caddyfile-siyuan \
             .#caddyfile-zhiyuan \
+            .#caddyfile-ftp \
             .#repositories-siyuan \
             .#repositories-zhiyuan \
+            .#repositories-ftp \
             .#local-repositories-siyuan \
             .#local-repositories-zhiyuan \
+            .#local-repositories-ftp \
             .#rsync-gateway-siyuan \
             .#rsync-gateway-zhiyuan
 

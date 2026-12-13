@@ -1,13 +1,10 @@
-# Runtime / local data & compose overlays
+# Runtime / local data
 /data/
-/caddy/waf/blacklist/
-docker-compose.override.yml
 .env
 
-# Secrets (track only SOPS-encrypted files and .gitkeep)
+# Secrets (track only SOPS-encrypted files)
 /_secrets/
 /secrets/*
-!/secrets/.gitkeep
 !/secrets/*.sops
 !/secrets/*.sops.*
 !/secrets/shared/
@@ -18,9 +15,6 @@ docker-compose.override.yml
 /secrets/mirrors/*
 !/secrets/mirrors/*.sops
 !/secrets/mirrors/*.sops.*
-!/secrets/well-known/
-/secrets/well-known/*
-!/secrets/well-known/.gitkeep
 /hosts/*/secrets/*
 !/hosts/*/secrets/*.sops
 !/hosts/*/secrets/*.sops.*

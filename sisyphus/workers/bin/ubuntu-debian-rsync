@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+# shellcheck source=../lib/rsync.bash
+source "$WORKER_ROOT/lib/rsync.bash"
+
+src="${SISYPHUS_source:?SISYPHUS_source is required}"
+dest="${SISYPHUS_path:?SISYPHUS_path is required}"
+
+mkdir -p "$dest"
+apply_rsync_proxy
+
+common_args=(
+  --recursive --times --links --safe-links --hard-links
+  --no-o --no-g --stats --timeout=600
+  --partial-dir=.rsync-partial
+  --exclude=".~tmp~"
+)
+
+if [[ "$src" == rsync://* || "$src" == *::* ]]; then
+  common_args+=(--contimeout=60)
+fi
+
+if [ -n "${SISYPHUS_rsync_filter_file:-}" ]; then
+  if [ ! -r "$SISYPHUS_rsync_filter_file" ]; then
+    echo "ubuntu-debian-rsync: filter file not readable: $SISYPHUS_rsync_filter_file" >&2
+    exit 1
+  fi
+  common_args+=(--filter="merge $SISYPHUS_rsync_filter_file")
+fi
+
+# Stage 1: download pool packages directly into place before updating metadata indexes.
+run_rsync_once "$src" "$dest" \
+  "${common_args[@]}" \
+  --exclude="Packages*" \
+  --exclude="Sources*" \
+  --exclude="Release*" \
+  --exclude="InRelease" \
+  --exclude="Contents-*" \
+  --exclude="Translation-*" \
+  --exclude="by-hash/" \
+  --exclude="project/trace/*" \
+  "$@"
+
+# Stage 2: update metadata indexes and purge obsolete files.
+run_rsync_once "$src" "$dest" \
+  "${common_args[@]}" \
+  --delete \
+  --delete-after \
+  "$@"
+
+chmod 755 "$dest"

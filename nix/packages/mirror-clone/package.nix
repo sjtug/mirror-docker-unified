@@ -27,6 +27,17 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-qU2YT2WJ9brZNiAdCOW8KOrZ7ZkDI1CBOZWyW8j3CC8=";
   };
 
+  patches = [
+    ./0001-homebrew-gzip-timeout-retry.patch
+    ./0002-s3-head-object-snapshot-keys.patch
+    ./0003-stream-pipe-retry-and-range-resume.patch
+    ./0004-flathub-drop-legacy-appstream-and-skip-vanished-deltas.patch
+    ./0005-deterministic-index-pipe.patch
+    ./0006-dart-pub-skip-confirmed-checksum-mismatch.patch
+    ./0007-stream-pipe-progress-resumes-and-sas-refresh.patch
+    ./0008-s3-put-read-timeout-and-h2-adaptive-window.patch
+  ];
+
   cargoHash = "sha256-aqXn4AWsCLCREvGFNoKX+C7Yxht0N3rQWmE9Tr/oRws=";
 
   nativeBuildInputs = [ pkg-config ];

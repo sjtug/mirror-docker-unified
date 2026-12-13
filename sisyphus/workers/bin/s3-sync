@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec aws s3 sync --exact-timestamps --no-sign-request \
+  "${SISYPHUS_source:?SISYPHUS_source is required}" \
+  "${SISYPHUS_path:?SISYPHUS_path is required}" \
+  "$@"

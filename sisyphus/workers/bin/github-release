@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+
+# Always proxy api.github.com / github.com via mihomo (NO_PROXY bypasses S3 & Fastly CDN).
+apply_http_proxy 1
+
+repo_slug=""
+retain=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      repo_slug="$2"; shift 2 ;;
+    --retain)
+      retain="$2"; shift 2 ;;
+    *)
+      if [ -z "$repo_slug" ]; then
+        repo_slug="$1"; shift
+      elif [ -z "$retain" ]; then
+        retain="$1"; shift
+      else
+        echo "github-release: unexpected argument: $1" >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$repo_slug" ] && [ -n "${SISYPHUS_source:-}" ]; then
+  repo_slug="${SISYPHUS_source#https://github.com/}"
+  repo_slug="${repo_slug#http://github.com/}"
+  repo_slug="${repo_slug%.git}"
+  repo_slug="${repo_slug%/}"
+fi
+
+: "${repo_slug:?github-release: repository owner/name is required (via --repo or SISYPHUS_source)}"
+: "${retain:=5}"
+
+exec "$WORKER_ROOT/bin/mirror-clone" \
+  --workers 4 \
+  --target-type s3 \
+  --s3-prefix "github-release/$repo_slug" \
+  --s3-buffer-path /var/cache \
+  --s3-scan-metadata \
+  --print-plan 100 \
+  github-release \
+  --repo "$repo_slug" \
+  --version-to-retain "$retain"

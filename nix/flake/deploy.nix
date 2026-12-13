@@ -3,9 +3,11 @@
 {
   self,
   inputs,
+  fleet,
   ...
 }:
 let
+  inherit (inputs.nixpkgs) lib;
   hostPkgs = inputs.nixpkgs.legacyPackages.x86_64-linux;
   deployLib = inputs.deploy-rs.lib.x86_64-linux;
 
@@ -46,20 +48,14 @@ let
       chmod +x "$out/activate-rs"
     '';
 
-  mkNode =
-    {
-      hostname,
-      sshUser,
-      systemConfig,
-    }:
-    {
-      inherit hostname sshUser;
-      profiles.system-manager = {
-        user = "root";
-        profilePath = "/nix/var/nix/profiles/deploy-system-manager";
-        path = activateSystemManager systemConfig;
-      };
+  mkNode = name: _: {
+    hostname = name;
+    profiles.system-manager = {
+      user = "root";
+      profilePath = "/nix/var/nix/profiles/deploy-system-manager";
+      path = activateSystemManager self.systemConfigs.${name};
     };
+  };
 in
 {
   flake.deploy = {
@@ -71,33 +67,12 @@ in
     # First activation loads nix2container images into rootful Podman via skopeo.
     activationTimeout = 600;
 
-    nodes = {
-      mirror-siyuan = mkNode {
-        hostname = "mirror-siyuan";
-        sshUser = "comonad";
-        systemConfig = self.systemConfigs.mirror-siyuan;
-      };
-      mirror-zhiyuan = mkNode {
-        hostname = "mirror-zhiyuan";
-        sshUser = "comonad";
-        systemConfig = self.systemConfigs.mirror-zhiyuan;
-      };
-      mirror-ftp = mkNode {
-        hostname = "mirror-ftp";
-        sshUser = "comonad";
-        systemConfig = self.systemConfigs.mirror-ftp;
-      };
-      g-storage = mkNode {
-        hostname = "g-storage";
-        sshUser = "sjtug";
-        systemConfig = self.systemConfigs.g-storage;
-      };
-    };
+    nodes = lib.mapAttrs mkNode fleet.hosts;
   };
 
   perSystem =
-    { system, ... }:
+    { inputs', ... }:
     {
-      apps.deploy = inputs.deploy-rs.apps.${system}.default;
+      apps.deploy = inputs'.deploy-rs.apps.default;
     };
 }

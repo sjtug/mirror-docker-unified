@@ -28,51 +28,73 @@ let
   excludeDirectives = lib.optional (
     pCfg.excludePaths != [ ]
   ) "not path ${lib.concatStringsSep " " pCfg.excludePaths}";
-  matchConditions = [
-    "path_regexp ${pCfg.largeFileRegex}"
-  ]
-  ++ map (ua: "header User-Agent ${ua}") pCfg.userAgents
-  ++ map (cidr: "not remote_ip ${cidr}") pCfg.exemptRemoteIps;
 
-  cerberusSiteNodes = [
-    {
-      name = "handle_path ${pCfg.baseUrl}/*";
-      children = [ "cerberus_endpoint" ];
-    }
-    {
-      name = "@cerberus";
-      children = excludeDirectives ++ matchConditions;
-    }
-    {
-      name = "@except_cerberus_endpoint";
-      children = [
-        "not path ${pCfg.baseUrl}/*"
+  # When plain-HTTP browser UAs are unconditionally redirected to HTTPS, exclude
+  # those UAs from the HTTP `@cerberus` challenge matcher so `cerberus` (ordered
+  # before `redir`) lets `redir @http_browser_ua` send browsers to HTTPS (where
+  # WebCrypto `crypto.subtle` works and HTTPS Cerberus challenges them), while
+  # `block_only` still rejects already-blocked IPs and non-browser bots remain
+  # challenged on HTTP.
+  httpUserAgents =
+    if cfg.caddy.redirectHttpBrowsersToHttps.enable then
+      lib.subtractLists cfg.caddy.redirectHttpBrowsersToHttps.userAgents pCfg.userAgents
+    else
+      pCfg.userAgents;
+
+  mkCerberusSiteNodes =
+    userAgents:
+    let
+      matchConditions = [
+        "path_regexp ${pCfg.largeFileRegex}"
       ]
-      ++ excludeDirectives
-      ++ [
-        {
-          name = "not";
-          children = matchConditions;
-        }
-      ];
-    }
-    {
-      name = "cerberus @except_cerberus_endpoint";
-      children = [
-        "base_url ${pCfg.baseUrl}"
-        "block_only"
-      ];
-    }
-    {
-      name = "cerberus @cerberus";
-      children = [ "base_url ${pCfg.baseUrl}" ];
-    }
-  ];
+      ++ map (ua: "header User-Agent ${ua}") userAgents
+      ++ map (cidr: "not remote_ip ${cidr}") pCfg.exemptRemoteIps;
+    in
+    [
+      {
+        name = "handle_path ${pCfg.baseUrl}/*";
+        children = [ "cerberus_endpoint" ];
+      }
+    ]
+    ++ lib.optionals (userAgents != [ ]) [
+      {
+        name = "@cerberus";
+        children = excludeDirectives ++ matchConditions;
+      }
+    ]
+    ++ [
+      {
+        name = "@except_cerberus_endpoint";
+        children = [
+          "not path ${pCfg.baseUrl}/*"
+        ]
+        ++ excludeDirectives
+        ++ lib.optionals (userAgents != [ ]) [
+          {
+            name = "not";
+            children = matchConditions;
+          }
+        ];
+      }
+      {
+        name = "cerberus @except_cerberus_endpoint";
+        children = [
+          "base_url ${pCfg.baseUrl}"
+          "block_only"
+        ];
+      }
+    ]
+    ++ lib.optionals (userAgents != [ ]) [
+      {
+        name = "cerberus @cerberus";
+        children = [ "base_url ${pCfg.baseUrl}" ];
+      }
+    ];
 
-  cerberusHook = [
+  mkCerberusHook = userAgents: [
     {
       priority = pCfg.priority;
-      nodes = cerberusSiteNodes;
+      nodes = mkCerberusSiteNodes userAgents;
     }
   ];
 in
@@ -135,7 +157,8 @@ in
 
     mail = lib.mkOption {
       type = lib.types.str;
-      default = "sjtug-mirror-maintainers@googlegroups.com";
+      default = cfg.caddy.email;
+      defaultText = lib.literalExpression "config.mirror.caddy.email";
     };
 
     prefixCfg = lib.mkOption {
@@ -155,7 +178,7 @@ in
 
     largeFileRegex = lib.mkOption {
       type = lib.types.str;
-      default = ''\.(?:iso|exe|dmg|run|zip|tar|tgz|txz|raw|img|ova|vhd|grd|qcow2|7z)(?:\.gz|\.xz)?$'';
+      default = ''\.(?:iso|exe|dmg|run|zip|tar|tgz|txz|tbz2|tzst|raw|img|ova|vhd|grd|qcow2|7z|deb|udeb|ddeb|rpm|drpm|apk|ipk|xbps)(?:\.(?:gz|xz|bz2|zst|lz|lzma))?$'';
     };
 
     userAgents = lib.mkOption {
@@ -170,7 +193,7 @@ in
 
     exemptRemoteIps = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [ "10.0.0.0/8" ];
+      default = [ ];
     };
   };
 
@@ -194,8 +217,8 @@ in
       ];
 
       siteHooks.afterCommon = {
-        http = cerberusHook;
-        https = cerberusHook;
+        http = mkCerberusHook httpUserAgents;
+        https = mkCerberusHook pCfg.userAgents;
       };
     };
   };

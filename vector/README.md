@@ -54,8 +54,8 @@ the central sink.
 The same normalized event feeds local Prometheus metrics. Vector derives the
 repository from the first URL path segment (`/git/<repo>` is kept as a compound
 repository name), excludes root and operational `/monitor/`, `/sisyphus/`, and `/lug/`
-requests, and validates the label against the site-specific generated
-`caddy/repositories.<site>.csv` enrichment table. Unknown public path segments
+requests, and validates the label against the site-specific Nix-generated
+`repositories.csv` enrichment table (mounted at `/etc/vector/repositories.csv`). Unknown public path segments
 share the bounded `_other` label instead of creating attacker-controlled time
 series. Method labels are similarly bounded to `GET`, `HEAD`, or `OTHER`, and
 status labels to HTTP classes.
@@ -71,10 +71,12 @@ Caddy publishes the endpoint as authenticated `/monitor/vector/metrics`.
 Vector restarts reset counters and Prometheus `rate`/`increase` handle resets.
 
 `run.sh` always loads `vector.yaml`, which owns parsing, metrics, and parse-error
-output. It adds `central-sink.yaml` when `ca.crt`, `client.crt`, and
-`client.key` are readable under `/etc/mirrorz/vector/tls`. The Siyuan and
-Zhiyuan Compose overrides set `VECTOR_REQUIRE_CENTRAL_FORWARDING=true`, so
-production fails closed when credentials are absent. Central sink healthchecks
+output. Central forwarding is controlled by `mirror.vector.centralForwarding`
+(`VECTOR_CENTRAL_FORWARDING_MODE=disabled|optional|required`, defaulting to
+`disabled` in the reusable module). Production SJTUG mirror hosts set
+`mirror.vector.centralForwarding = "required"` in `hosts/_fleet/mirror.nix`,
+failing closed (exit 78) if `central-sink.yaml` or `/etc/mirrorz/vector/tls/{ca.crt,client.crt,client.key}`
+are missing. Central sink healthchecks
 are disabled because its 4 GiB disk buffer is the outage boundary: collector
 unavailability queues logs without taking down `/monitor/vector/metrics`.
 

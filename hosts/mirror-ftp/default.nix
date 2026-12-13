@@ -6,13 +6,14 @@
   ...
 }:
 let
+  domain = config.mirror.domain;
   vsftpdCertSync = pkgs.writeShellScript "vsftpd-cert-sync" ''
     set -euo pipefail
-    src_dir="${config.mirror.dataDir}/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/ftp.sjtu.edu.cn"
-    src_crt="$src_dir/ftp.sjtu.edu.cn.crt"
-    src_key="$src_dir/ftp.sjtu.edu.cn.key"
-    dst_crt="/etc/pki/tls/certs/ftp.sjtu.edu.cn.cer"
-    dst_key="/etc/pki/tls/private/ftp.sjtu.edu.cn.key"
+    src_dir="${config.mirror.caddy.dataDir}/caddy/certificates/acme-v02.api.letsencrypt.org-directory/${domain}"
+    src_crt="$src_dir/${domain}.crt"
+    src_key="$src_dir/${domain}.key"
+    dst_crt="/etc/pki/tls/certs/${domain}.cer"
+    dst_key="/etc/pki/tls/private/${domain}.key"
 
     if [ ! -r "$src_crt" ] || [ ! -r "$src_key" ]; then
       echo "vsftpd-cert-sync: Caddy certificate not yet present at $src_crt; skipping"
@@ -33,6 +34,7 @@ in
   imports = [
     self.systemManagerModules.common
     self.systemManagerModules.mirror-host
+    ../_fleet/mirror.nix
   ];
 
   # Host runs AlmaLinux 9.9; system-manager defaults to nixos/ubuntu/debian only.
@@ -41,48 +43,17 @@ in
   # AlmaLinux 9 runs SELinux in permissive mode; disable container SELinux
   # relabeling so bind mounts onto legacy `/home/ftp` and `/var/lib/mirror`
   # never fail on missing container_file_t contexts.
-  environment.etc."containers/containers.conf" = {
-    replaceExisting = true;
-    text = ''
-      [containers]
-      label = false
-    '';
-  };
-
-  # Stop journald from duplicating high-volume Podman container logs into
-  # rsyslog (/var/log/messages) and cap on-disk journal usage on the 50G root disk.
-  environment.etc."systemd/journald.conf.d/10-mirror-limits.conf" = {
-    replaceExisting = true;
-    text = ''
-      [Journal]
-      ForwardToSyslog=no
-      SystemMaxUse=2G
-    '';
-  };
+  services.podman.disableSelinuxLabeling = true;
 
   services.mihomo.enable = true;
 
-  services.nixMaintenance.daemonConfig = {
-    allowedUsers = [
-      "root"
-      "@sudo"
-      "@wheel"
-    ];
-    trustedUsers = [
-      "root"
-      "@sudo"
-      "@wheel"
-    ];
-    substituters = [
-      "https://mirror.sjtu.edu.cn/nix-channels/store?priority=30"
-      "https://cache.nixos.org?priority=40"
-    ];
-  };
+  services.nixMaintenance.daemonConfig.substituters = [
+    "https://mirror.sjtu.edu.cn/nix-channels/store?priority=30"
+    "https://cache.nixos.org?priority=40"
+  ];
 
   mirror = {
     enable = true;
-    site = "ftp";
-    domain = "ftp.sjtu.edu.cn";
 
     storage = {
       mountpoint = "/home/ftp";
@@ -102,6 +73,14 @@ in
       logClientKey = ./secrets/log-client.sops.key;
     };
 
+    # Demand-driven ClickHouse -> jCloud S3 backfill (start with nix-channels/store;
+    # expand enabledStorages once verified live). ClickHouse endpoint is injected
+    # from SOPS (`secrets/mirrors/endpoints.sops.yaml`).
+    s3Backfill = {
+      enable = true;
+      enabledStorages = [ "nix-channels/store" ];
+    };
+
     ipv6ServiceNet = {
       enableIpv6 = true;
       subnets = [
@@ -111,16 +90,13 @@ in
     };
 
     caddy = {
-      sites = {
-        ftp = {
-          bases = [
-            "ftp.sjtu.edu.cn"
-            "ftp6.sjtu.edu.cn"
-          ];
-          config = ./config.toml;
-        };
+      sites.${config.mirror.site} = {
+        bases = [
+          domain
+          "ftp6.sjtu.edu.cn"
+        ];
+        config = config.mirror.sisyphus.configFile;
       };
-      siteOrder = [ "ftp" ];
       rootFileServer = true;
       httpRootFileServer = true;
       memoryMax = "30G";
@@ -138,30 +114,19 @@ in
           ];
         }
       ];
-      plugins = {
-        waf.enable = true;
-        bandwidthQuota.enable = true;
-        cerberus = {
-          enable = true;
-          difficulty = 14;
-        };
-      };
     };
-
-    sisyphus.configFile = ./config.toml;
 
     rsyncd = {
       configFile = ./rsyncd.conf;
       motdFile = ./motd;
     };
 
-    # Uses the shared CN=sjtu mTLS identity in /etc/mirrorz/vector/tls
-    # (also shared with ban-dream-mmdb.service).
-    vector.requireCentralForwarding = true;
-
     collectors = {
-      enable = true;
-      iscsiEnable = false;
+      excludeRepoSizes = [
+        "epel"
+        "pub"
+        "sites"
+      ];
       extraRepoSizes = {
         "debian-archive" = "pub/.mirror2/archive.debian.org";
       };

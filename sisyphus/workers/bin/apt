@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+sanitise_uri() {
+  local url="${1}"
+  url="${url#*://}"
+  url="${url#*@}"
+  echo "${url}"
+}
+
+name="${SISYPHUS_name:?SISYPHUS_name is required}"
+apt_base="${SISYPHUS_apt_mirror_path:?SISYPHUS_apt_mirror_path is required}"
+dest="${SISYPHUS_path:?SISYPHUS_path is required}"
+src="${SISYPHUS_source:?SISYPHUS_source is required}"
+arch_csv="${SISYPHUS_arch:?SISYPHUS_arch is required}"
+repo_csv="${SISYPHUS_repo:?SISYPHUS_repo is required}"
+
+list_file="$(mktemp "/tmp/apt-mirror-${name}.XXXXXX.list")"
+trap 'rm -f "$list_file"' EXIT
+
+cat <<EOF > "$list_file"
+set base_path    	$apt_base/$name
+set mirror_path  	\$base_path/mirror
+set skel_path    	\$base_path/skel
+set var_path     	\$base_path/var
+set run_postmirror    	0
+set _autoclean 		1
+set defaultarch  	null
+EOF
+
+src="${src%/}/"
+
+IFS="," read -r -a archs <<< "$arch_csv"
+modules=()
+IFS="," read -r -a repos <<< "$repo_csv"
+for repo in "${repos[@]}"; do
+  IFS=':' read -r module dist components <<< "$repo"
+  module="${module# }"
+  modules+=("$module")
+  for arch in "${archs[@]}"; do
+    echo "deb-$arch ${src}${module} $dist $components" >> "$list_file"
+  done
+done
+
+mapfile -t uniq_modules < <(printf '%s\n' "${modules[@]}" | sort -u)
+for module in "${uniq_modules[@]}"; do
+  echo "clean ${src}${module}" >> "$list_file"
+done
+
+apt-mirror "$list_file"
+
+rel_path="$(sanitise_uri "$src")"
+target_dir="$apt_base/$name/mirror/$rel_path"
+if [ -L "$dest" ] || [ ! -e "$dest" ]; then
+  ln -sfn "$(realpath --no-symlinks --relative-to="$(dirname "$dest")" "$target_dir")" "$dest"
+fi

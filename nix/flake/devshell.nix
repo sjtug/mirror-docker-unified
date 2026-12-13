@@ -1,7 +1,6 @@
 # Development shell combining Python/uv, Go, monitoring linters, sops,
 # deploy-rs, system-manager, and documentation tooling.
 {
-  inputs,
   nixLib,
   ...
 }:
@@ -11,7 +10,7 @@
       config,
       pkgs,
       lib,
-      system,
+      inputs',
       sisyphusTooling,
       ...
     }:
@@ -42,18 +41,10 @@
           pkgs.prometheus.cli
           pkgs.shellcheck
           pkgs.sops
-          inputs.deploy-rs.packages.${system}.default
-
-          (pkgs.texliveSmall.withPackages (ps: [
-            ps.latexmk
-            ps.luatex
-            ps.beamertheme-metropolis
-            ps.pgfopts
-            ps.fira
-          ]))
+          inputs'.deploy-rs.packages.default
         ]
         ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-          inputs.system-manager.packages.${system}.default
+          inputs'.system-manager.packages.default
         ];
 
         env = {

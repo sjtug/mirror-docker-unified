@@ -25,11 +25,10 @@ let
     tmpPerms
     ;
 
-  pythonEnv = python.withPackages (
-    ps:
-    [ ps.python-dateutil ]
-    ++ lib.optional (mirrorPkgs ? sisyphus-schema-python) mirrorPkgs.sisyphus-schema-python
-  );
+  pythonEnv = python.withPackages (ps: [
+    ps.python-dateutil
+    mirrorPkgs.sisyphus-schema-python
+  ]);
   workerTools = [
     pkgs.rsync
     pkgs.wget
@@ -51,29 +50,31 @@ let
     pkgs.util-linux # flock
     pkgs.hostname
     pkgs.ostree
+    pkgs.diskus
     mirrorPkgs.apt-mirror
+    mirrorPkgs.genisolist
   ];
   app = pkgs.runCommand "sisyphus-app" { } ''
     mkdir -p $out/app/v2 $out/app/rsync_sjtug $out/root/.ssh
     ln -s ${lib.getExe mirrorPkgs.sisyphus} $out/app/sisyphus
     ln -s ${lib.getExe mirrorPkgs.mirror-clone} $out/app/v2/mirror-clone
+    ln -s ${mirrorPkgs.genisolist}/share/genisolist $out/app/genisolist
     for f in ${mirrorPkgs.rsync-sjtug}/bin/*; do
       ln -s "$f" $out/app/rsync_sjtug/
     done
-    # ftpsync needs a writable etc/ (debian.sh renders ftpsync.conf there),
+    # ftpsync needs a writable etc/ (ftpsync.sh renders ftpsync.conf there),
     # so copy instead of symlinking; perms below make it writable.
     cp -r ${mirrorPkgs.archvsync} $out/app/archvsync
     chmod -R u+w $out/app/archvsync
 
-    # Seed known_hosts as a fallback cache; rsync_ssh.sh refreshes host
-    # keys with ssh-keyscan before each sync (keys rotate over time).
+    # Reviewed SSH host keys and config for SSH rsync transport.
     cp ${relativeToRoot "sisyphus/known_hosts"} $out/root/.ssh/known_hosts
     cp ${relativeToRoot "sisyphus/ssh_config"} $out/root/.ssh/config
 
-    # `git config --global credential.helper ...` from the old Dockerfile.
+    # Read-only git credential helper mounted from the relocatable mirror-workers bundle.
     cat > $out/root/.gitconfig <<'EOF'
     [credential]
-    	helper = /worker-script/git-credential-helper.sh
+    	helper = /opt/mirror-workers/bin/git-credential-helper
     EOF
   '';
   root = shellRoot workerTools;

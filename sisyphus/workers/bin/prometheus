@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+repos=(
+  "prometheus/prometheus"
+  "prometheus/node_exporter"
+  "prometheus/alertmanager"
+  "prometheus/blackbox_exporter"
+  "prometheus/consul_exporter"
+  "prometheus/graphite_exporter"
+  "prometheus/haproxy_exporter"
+  "prometheus/memcached_exporter"
+  "prometheus/mysqld_exporter"
+  "prometheus/pushgateway"
+  "prometheus/statsd_exporter"
+)
+
+failed=()
+for repo in "${repos[@]}"; do
+  if ! "$WORKER_ROOT/bin/github-release" --repo "$repo" --retain 5; then
+    echo "prometheus: failed to sync $repo" >&2
+    failed+=("$repo")
+  fi
+done
+
+if [ "${#failed[@]}" -gt 0 ]; then
+  printf 'prometheus: %d repo(s) failed: %s\n' "${#failed[@]}" "${failed[*]}" >&2
+  exit 1
+fi

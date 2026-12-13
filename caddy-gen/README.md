@@ -1,136 +1,63 @@
 # caddy-gen
 
-The Caddyfile generator for SJTUG mirror.
+Build-time Caddyfile and repository manifest generator for SJTUG mirrors (`mirror-siyuan`, `mirror-zhiyuan`, `mirror-ftp`).
 
-caddy-gen reads Sisyphus configuration of Siyuan and Zhiyuan, then generates the
-corresponding Caddyfile for both servers. It also emits two monitoring inputs
-per site:
+`caddy-gen` is invoked at Nix build time by `nix/modules/mirror-host/caddy/default.nix` with a Nix-composed JSON `--spec` and writes three validated artifacts into `-o/--output`:
 
-- `caddy/repositories.<site>.csv`: bounded repository labels loaded by Vector;
-- `caddy/local-repositories.<site>.txt`: local top-level repository names used
-  by the node-exporter size collector.
+- `Caddyfile`: full site configuration validated with `caddy validate --adapter caddyfile`;
+- `repositories.csv`: bounded repository labels mounted into edge Vector;
+- `local-repositories.txt`: local top-level repository names read by `mirror-repo-size-collector`.
 
-These files are generated artifacts and are checked by `--fail-on-change` with
-the Caddyfiles. The common generated monitor routes expose authenticated Caddy,
-node-exporter, cAdvisor, Sisyphus, mirror-intel, Vector, and rsync-gateway metrics.
-The Caddy admin proxy rewrites to `/metrics` and sends
-`Host: localhost:2019`; omitting that header makes the admin API return
-`403 host not allowed`.
-
-## Web application firewall
-
-Every generated public site runs `caddy-waf` before Cerberus and redirects. Its
-configuration lives under `caddy/waf/`:
-
-- `general-policy.json` is the extension point for general rules and is currently empty;
-- `crawler-policy.json` blocks crawler User-Agents confirmed in `crawler.md`;
-- the private `blacklist` submodule contains `crawler-ip-blacklist.txt`, with
-  the immediate and historical ban networks, `dns-blacklist.txt` for exact
-  hostname bans, and `bandwidth-quota-whitelist.txt` for quota and WAF
-  IP-reputation exemptions.
-
-Initialize the private submodule before generation, validation, or deployment:
+Inspect generated artifacts locally with:
 
 ```sh
-git submodule update --init caddy/waf/blacklist
+nix build .#caddyfile-siyuan .#caddyfile-zhiyuan .#caddyfile-ftp
+nix build .#repositories-siyuan .#repositories-zhiyuan .#repositories-ftp
 ```
 
-Developer and deployment credentials performing that command need read access
-to the private `sjtug/blacklist` repository. GitHub Actions deliberately skips
-the private submodule and selects the tracked, empty `*.txt.example` fixtures
-through `docker-compose.ci.yml` and the flake validation hooks.
+## Security & Middleware Plugins
 
-Rule paths use `{$CADDY_WAF_DIR:caddy/waf}`. The access-list paths can be
-overridden independently with `CADDY_WAF_IP_BLACKLIST_FILE`,
-`CADDY_WAF_IP_WHITELIST_FILE`, and `CADDY_WAF_DNS_BLACKLIST_FILE`. Production
-Compose points all four variables at the read-only `/etc/caddy/waf` mount and
-its private submodule. WAF events
-default to `/var/log/caddy/mirrorz/waf.log` and can be moved with
-`CADDY_WAF_LOG_PATH`. Generic clients such as `python-requests` and `aria2` are
-deliberately not blocked globally because legitimate mirror clients use them.
+WAF (`caddy-waf`), download byte quotas (`bandwidth_quota`), and PoW challenges (`cerberus`) are composed declaratively via Nix submodules under `nix/modules/mirror-host/caddy/plugins/` and injected into `caddy-gen` through `spec.global_nodes` and `spec.site_hooks`:
 
-## Repository download quotas
+- **WAF (`waf.nix`)**: loads static JSON rules from `caddy/waf/{general,crawler}-policy.json` (mounted at `/etc/caddy/waf:ro`), reads mutable host IP/DNS lists from `mirror.caddy.blacklistDir` (`/var/lib/mirror/caddy/waf/blacklist` -> `/etc/caddy/waf/blacklist:ro`), and writes rolling JSON logs to `/var/log/caddy/waf/waf.log`.
+- **Bandwidth quota (`bandwidth-quota.nix`)**: enforces rolling 5h / 7d / 30d per-`/24` (IPv4) and `/64` (IPv6) download limits on directly served routes, persisting rotating state at `/data/bandwidth-quota.db` and sharing the host whitelist in `mirror.caddy.blacklistDir`.
+- **Cerberus (`cerberus.nix`)**: applies proof-of-work challenges to browser-like requests for large archive/ISO files outside `10.0.0.0/8`.
 
-Generated repository-serving routes run the `bandwidth_quota` Caddy module from
-the SJTUG `caddy-waf` fork (`v0.4.1-sjtug.2`) after the WAF and before response
-encoding. Redirect-only repositories, frontend pages, `/mirrorz/*`, `/sisyphus/*`, `/lug/*`,
-`/monitor/*`, and `/.cerberus/*` are not quota-controlled. The policy is local to each mirror host and groups clients by
-IPv4 `/24` or IPv6 `/64`:
+## Repository Schema (`hosts/mirror-<site>/config.kdl`)
 
-- 30 GiB in a rolling 5-hour window;
-- 150 GiB in a rolling 7-day window;
-- 500 GiB in a rolling 30-day window.
+Each repository entry in `hosts/mirror-<site>/config.kdl` (layered on top of `sisyphus/templates.kdl` and parsed via the shared Rust/PyO3 `sisyphus_schema` KDL v2.0.0 binding) separates synchronization, serving, and mirrorz metadata into explicit sections:
 
-Only body bytes successfully written by `GET` responses with status `200`–`299`
-count, including `206` range responses. Accounting happens as responses stream,
-so reaching a limit prevents new repository downloads even while existing
-transfers continue. A request rejected by any window receives `429 Too Many
-Requests`, `Cache-Control: private, no-store`, and a `Retry-After` value for the
-first time all exhausted rolling windows have resumed.
+- `sync` & `sync { args ...; env ... }` (owned by `sisyphus` & `sisyphus exec`)
+- `serve` (owned by `caddy-gen` & `gateway-gen`)
+- `mirrorz` (owned by `/opt/mirror-workers/bin/mirrorz`)
 
-Usage state is shared by all generated hostnames in one Caddy process and is
-persisted at `CADDY_BANDWIDTH_QUOTA_DB` (production defaults to
-`/data/bandwidth-quota.db`). If that database cannot be opened or loaded, Caddy
-logs an error and continues with fresh in-memory state rather than taking the
-mirror offline. A hard shutdown may lose up to one second of flushed state and
-less than 1 MiB of buffered accounting per in-flight response.
+See [`sisyphus/README.md`](../sisyphus/README.md) for fleet templates and extension rules.
 
-Networks listed in the private
-`blacklist/bandwidth-quota-whitelist.txt` bypass quota accounting and
-enforcement and are exempt from the WAF's IP blacklist, country, and ASN
-checks. DNS, rate-limit, and rule-engine checks still apply. WAF exemptions are
-hot-reloaded; reload Caddy after changing the file to also refresh quota
-exemptions. Quota metrics are exposed with the normal Caddy
-metrics as `caddy_bandwidth_quota_counted_bytes_total` and
-`caddy_bandwidth_quota_blocked_requests_total`.
+## Synchronization Config (`sync`)
 
-Each repository entry in `hosts/mirror-<site>/config.toml` (parsed via the shared Rust/PyO3 `sisyphus_schema` binding with `[defaults.*]` and `[presets.*]` resolution) separates synchronization, serving, and mirrorz metadata into explicit sections:
-
-- `[repos.<name>.sync]` & `[repos.<name>.sync.env]` (owned by `sisyphus` & `sisyphus exec`)
-- `[repos.<name>.serve]` (owned by `caddy-gen` & `gateway-gen`)
-- `[repos.<name>.mirrorz]` (owned by `mirrorz.py`)
-
-## Synchronization Config (`[repos.<name>.sync]`)
-
-- `shell_script`:
-  ```toml
-  [repos.alpine.sync]
-  type = "shell_script"
-  script = "/worker-script/rsync.sh"
-  source = "rsync://rsync.alpinelinux.org/alpine/"
-  interval = "1h 36min 40s"
-  path = "/srv/mirror/alpine"
+- Standard templated mirror (`(rsync)repo`):
+  ```kdl
+  (rsync)repo "alpine" interval="1h 36min 40s" source="rsync://rsync.alpinelinux.org/alpine/"
   ```
-- `external`:
-  ```toml
-  [repos.docker-registry.sync]
-  type = "external"
-
-  [repos.docker-registry.serve]
-  mode = "proxy"
-  proxy_to = "https://docker.siyuan.internal.sjtug.org/"
-  subdomain = "docker"
+- External reverse proxy (`sync external`):
+  ```kdl
+  repo "docker-registry" {
+      sync external
+      serve proxy proxy-to="https://docker.siyuan.internal.sjtug.org/" subdomain="docker"
+  }
   ```
-- Hidden/disabled redirect entry (served by Caddy, excluded from Sisyphus scheduling and summary):
-  ```toml
-  [repos.manjarostable]
-  disabled = true
-
-  [repos.manjarostable.sync]
-  type = "external"
-
-  [repos.manjarostable.serve]
-  mode = "redir"
-  target = "https://mirrors.sjtug.sjtu.edu.cn/manjaro/stable/"
+- Hidden redirect entry (served by Caddy, excluded from Sisyphus public summary and MirrorZ):
+  ```kdl
+  (redir)repo "manjarostable" hidden=#true target="https://mirror.sjtu.edu.cn/manjaro/stable"
   ```
 
-## Serving Config (`[repos.<name>.serve]`)
+## Serving Config (`serve`)
 
-- `mode = "default"`: serves files from `serve.path` (defaults to `sync.path`), which must share the same suffix as `name`. Standard repositories under `storage_container_dir` are consolidated into a single `@static_repos` handler that serves regular files and `index.html` directly via Caddy `file_server` (`sendfile`) and delegates directory listings to the `yadex` sidecar (`upstreams.yadex`, falling back to `browse { file_limit 1000 }` when `yadex` is disabled or for custom-root entries).
-- `mode = "rsync_gateway"`: reverse proxies to `rsync-gateway:8000` (with `s3_bucket` from `serve.s3_bucket` or `sync.env.s3_bucket`).
-- `mode = "mirror_intel"`: reverse proxies to `mirror-intel:8000`.
-- `mode = "git"`: reverse proxies Git Smart/Dumb HTTP requests and bare-repo browser visits (plus `/git/`) to `git-backend`, which serves a static usage guide page on bare repository roots. Entries whose `name` omits `.git` while `path` ends in `.git` also accept `<name>.git` aliases.
-- `mode = "redir"` / `mode = "redir_force"`: redirects to `serve.target`.
-- `mode = "proxy"`: reverse proxies to `serve.proxy_to` (optional `strip_prefix = true`).
-- `mode = "ignore"`: sync-only entry (not served by Caddy).
-- Optional fields: `subdomain`, `no_redir_http`, `no_direct_serve`, `show_hidden`, `unified` (`""` | `"disable"` | `"proxy"`), `extra_directives`.
+- `default`: serves files from `serve.path` (defaults to `sync.path`), which must share the same suffix as `name`. Standard repositories under `storage_container_dir` are consolidated into a single `@static_repos` handler that serves regular files and `index.html` directly via Caddy `file_server` (`sendfile`) and delegates directory listings to the `yadex` sidecar (`upstreams.yadex`, falling back to `browse { file_limit 1000 }` when `yadex` is disabled or for custom-root entries).
+- `rsync-gateway`: reverse proxies to `rsync-gateway:8000` (uses host `mirror.storage.s3.bucket` by default, or per-repo `serve s3-bucket="..."`).
+- `mirror-intel`: reverse proxies to `mirror-intel:8000`.
+- `git`: reverse proxies Git Smart/Dumb HTTP requests and bare-repo browser visits (plus `/git/`) to `git-backend`, which serves a static usage guide page on bare repository roots. Entries whose `name` omits `.git` while `path` ends in `.git` also accept `<name>.git` aliases.
+- `redir` / `redir-force`: redirects to `serve.target`.
+- `proxy`: reverse proxies to `serve.proxy-to` (optional `strip-prefix=#true`).
+- `ignore`: sync-only entry (not served by Caddy).
+- Optional fields: `subdomain`, `no-redir-http`, `no-direct-serve`, `show-hidden`, `unified` (`"default"` | `"disable"` | `"proxy"`), `extra-directives`. Disk size accounting is decoupled from `unified` and controlled via `mirror.collectors.excludeRepoSizes`.

@@ -27,7 +27,7 @@ let
     name = "bandwidth_quota @bandwidth_quota_download";
     children = [
       "state_path {$CADDY_BANDWIDTH_QUOTA_DB:${pCfg.statePath}}"
-      "whitelist_file {$CADDY_BANDWIDTH_QUOTA_WHITELIST_FILE:caddy/waf/blacklist/bandwidth-quota-whitelist.txt}"
+      "whitelist_file {$CADDY_BANDWIDTH_QUOTA_WHITELIST_FILE:${pCfg.whitelistFile}}"
       "ipv4_prefix ${toString pCfg.ipv4Prefix}"
       "ipv6_prefix ${toString pCfg.ipv6Prefix}"
     ]
@@ -71,7 +71,8 @@ in
 
     whitelistFile = lib.mkOption {
       type = lib.types.str;
-      default = "/etc/caddy/waf/blacklist/bandwidth-quota-whitelist.txt";
+      default = "${cfg.caddy.blacklistContainerDir}/bandwidth-quota-whitelist.txt";
+      defaultText = lib.literalExpression ''"''${config.mirror.caddy.blacklistContainerDir}/bandwidth-quota-whitelist.txt"'';
     };
 
     ipv4Prefix = lib.mkOption {

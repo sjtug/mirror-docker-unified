@@ -1,12 +1,8 @@
 # Shared helpers for nix2container images under `nix/containers/`.
 #
-# Replaces the per-service Dockerfiles for every image whose contents we can
-# express in Nix. Build & load into Docker with:
-#
-#   nix run .#image-<name>.copyToDockerDaemon
-#
-# (see the `nix-images` Makefile target). The frontend image is built by its
-# own flake (`inputs.frontend`).
+# Loaded directly into rootful Podman containers-storage by system-manager
+# Quadlet units via `nixLib.quadlet.withNix2ContainerImage`. The frontend image
+# is built by its own flake (`inputs.frontend`).
 {
   pkgs,
   lib,

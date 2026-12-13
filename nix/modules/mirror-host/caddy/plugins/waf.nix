@@ -32,11 +32,11 @@ let
   wafNode = {
     name = "waf";
     children =
-      map (name: "rule_file {$CADDY_WAF_DIR:caddy/waf}/${name}") orderedRuleNames
+      map (name: "rule_file {$CADDY_WAF_DIR:${pCfg.wafContainerDir}}/${name}") orderedRuleNames
       ++ [
-        "ip_blacklist_file {$CADDY_WAF_IP_BLACKLIST_FILE:caddy/waf/blacklist/crawler-ip-blacklist.txt}"
-        "ip_whitelist_file {$CADDY_WAF_IP_WHITELIST_FILE:caddy/waf/blacklist/bandwidth-quota-whitelist.txt}"
-        "dns_blacklist_file {$CADDY_WAF_DNS_BLACKLIST_FILE:caddy/waf/blacklist/dns-blacklist.txt}"
+        "ip_blacklist_file {$CADDY_WAF_IP_BLACKLIST_FILE:${pCfg.ipBlacklistFile}}"
+        "ip_whitelist_file {$CADDY_WAF_IP_WHITELIST_FILE:${pCfg.ipWhitelistFile}}"
+        "dns_blacklist_file {$CADDY_WAF_DNS_BLACKLIST_FILE:${pCfg.dnsBlacklistFile}}"
         "anomaly_threshold ${toString pCfg.anomalyThreshold}"
         "max_request_body_size ${toString pCfg.maxRequestBodySize}"
         "log_severity ${pCfg.logSeverity}"
@@ -71,9 +71,7 @@ let
 in
 {
   options.mirror.caddy.plugins.waf = {
-    enable = lib.mkEnableOption "Caddy WAF plugin" // {
-      default = true;
-    };
+    enable = lib.mkEnableOption "Caddy WAF plugin";
 
     priority = lib.mkOption {
       type = lib.types.int;
@@ -83,48 +81,38 @@ in
 
     ruleFiles = lib.mkOption {
       type = lib.types.attrsOf lib.types.path;
-      default = {
-        "general-policy.json" = nixLib.relativeToRoot "caddy/waf/general-policy.json";
-        "crawler-policy.json" = nixLib.relativeToRoot "caddy/waf/crawler-policy.json";
-      };
-      defaultText = lib.literalExpression ''
-        {
-          "general-policy.json" = nixLib.relativeToRoot "caddy/waf/general-policy.json";
-          "crawler-policy.json" = nixLib.relativeToRoot "caddy/waf/crawler-policy.json";
-        }
-      '';
+      default = { };
       description = "Map of filename -> Nix path installed into /etc/caddy/waf and loaded as `rule_file`.";
     };
 
     ruleFileOrder = lib.mkOption {
       type = lib.types.nullOr (lib.types.listOf lib.types.str);
-      default = [
-        "general-policy.json"
-        "crawler-policy.json"
-      ];
+      default = null;
       description = "Optional explicit load order for keys in `ruleFiles`.";
     };
 
-    blacklistDir = lib.mkOption {
+    wafContainerDir = lib.mkOption {
       type = lib.types.str;
-      default = "${cfg.dataDir}/caddy/waf/blacklist";
-      defaultText = lib.literalExpression ''"''${config.mirror.dataDir}/caddy/waf/blacklist"'';
-      description = "Host directory holding mutable Caddy WAF blacklist/whitelist files.";
+      default = "/etc/caddy/waf";
+      description = "Container mountpoint for static Caddy WAF rule files.";
     };
 
     ipBlacklistFile = lib.mkOption {
       type = lib.types.str;
-      default = "/etc/caddy/waf/blacklist/crawler-ip-blacklist.txt";
+      default = "${cfg.caddy.blacklistContainerDir}/crawler-ip-blacklist.txt";
+      defaultText = lib.literalExpression ''"''${config.mirror.caddy.blacklistContainerDir}/crawler-ip-blacklist.txt"'';
     };
 
     ipWhitelistFile = lib.mkOption {
       type = lib.types.str;
-      default = "/etc/caddy/waf/blacklist/bandwidth-quota-whitelist.txt";
+      default = "${cfg.caddy.blacklistContainerDir}/bandwidth-quota-whitelist.txt";
+      defaultText = lib.literalExpression ''"''${config.mirror.caddy.blacklistContainerDir}/bandwidth-quota-whitelist.txt"'';
     };
 
     dnsBlacklistFile = lib.mkOption {
       type = lib.types.str;
-      default = "/etc/caddy/waf/blacklist/dns-blacklist.txt";
+      default = "${cfg.caddy.blacklistContainerDir}/dns-blacklist.txt";
+      defaultText = lib.literalExpression ''"''${config.mirror.caddy.blacklistContainerDir}/dns-blacklist.txt"'';
     };
 
     logPath = lib.mkOption {
@@ -191,9 +179,15 @@ in
   };
 
   config = lib.mkIf (cfg.enable && pCfg.enable) {
+    assertions = [
+      {
+        assertion = pCfg.ruleFiles != { };
+        message = "mirror.caddy.plugins.waf.ruleFiles must not be empty when mirror.caddy.plugins.waf.enable is true.";
+      }
+    ];
+
     systemd.tmpfiles.rules = [
-      "d ${pCfg.blacklistDir} 0755 root root -"
-      "d ${cfg.dataDir}/caddy/log/waf 0755 root root -"
+      "d ${cfg.caddy.logDir}/waf 0755 root root -"
     ];
 
     mirror.caddy = {
@@ -214,15 +208,14 @@ in
       };
 
       extraEnvironment = {
-        CADDY_WAF_DIR = "/etc/caddy/waf";
+        CADDY_WAF_DIR = pCfg.wafContainerDir;
         CADDY_WAF_IP_BLACKLIST_FILE = pCfg.ipBlacklistFile;
         CADDY_WAF_IP_WHITELIST_FILE = pCfg.ipWhitelistFile;
         CADDY_WAF_DNS_BLACKLIST_FILE = pCfg.dnsBlacklistFile;
       };
 
       extraVolumes = [
-        "${wafPolicyDir}:/etc/caddy/waf:ro"
-        "${pCfg.blacklistDir}:/etc/caddy/waf/blacklist:ro"
+        "${wafPolicyDir}:${pCfg.wafContainerDir}:ro"
       ];
 
       validationEnv = {

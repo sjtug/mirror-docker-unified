@@ -13,7 +13,6 @@
     src = lib.fileset.toSource {
       root = ../src;
       fileset = lib.fileset.unions [
-        ../src/config.py
         ../src/gateway-gen.py
         ../src/gateway_gen_test.py
       ];
@@ -32,17 +31,9 @@
 
     installPhase = ''
       runHook preInstall
-      install -Dm644 config.py -t "$out/libexec/gateway-gen"
       install -Dm755 gateway-gen.py "$out/bin/gateway-gen"
       runHook postInstall
     '';
-
-    makeWrapperArgs = [
-      "--prefix"
-      "PYTHONPATH"
-      ":"
-      "${placeholder "out"}/libexec/gateway-gen"
-    ];
 
     preCheck = ''
       export PYTHONPATH="$PWD''${PYTHONPATH:+:$PYTHONPATH}"

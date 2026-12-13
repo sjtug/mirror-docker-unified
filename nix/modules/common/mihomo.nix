@@ -13,12 +13,11 @@
   config,
   lib,
   pkgs,
-  nixLib,
-  mirrorPackages,
   ...
 }:
 let
   cfg = config.services.mihomo;
+  runtimeDir = "/run/mihomo";
 
   pythonYaml = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
 
@@ -109,14 +108,14 @@ let
     ${lib.optionalString (cfg.podmanBindAddress != null) ''
       ${pkgs.procps}/bin/sysctl -q -w net.ipv4.ip_nonlocal_bind=1
     ''}
-    ln -sfn ${cfg.geoipFile} /run/mihomo/Country.mmdb
+    ln -sfn ${cfg.geoipFile} ${runtimeDir}/Country.mmdb
     ${pythonYaml}/bin/python3 ${renderConfigScript} \
-      ${lib.escapeShellArg config.sops.secrets."mihomo/config.yaml".path} \
-      /run/mihomo/config.yaml \
+      ${lib.escapeShellArg cfg.configFile} \
+      ${runtimeDir}/config.yaml \
       ${lib.escapeShellArg cfg.localBindAddress} \
       ${lib.escapeShellArg listenersSpec} \
       ${lib.escapeShellArg extraHostsSpec}
-    ${lib.getExe cfg.package} -t -d /run/mihomo -f /run/mihomo/config.yaml
+    ${lib.getExe cfg.package} -t -d ${runtimeDir} -f ${runtimeDir}/config.yaml
   '';
 in
 {
@@ -132,22 +131,24 @@ in
 
     geoipFile = lib.mkOption {
       type = lib.types.path;
-      default = mirrorPackages.clash-geoip;
-      defaultText = lib.literalExpression "mirrorPackages.clash-geoip";
-      description = "Pinned MaxMind Country.mmdb database symlinked into /run/mihomo.";
+      description = "Pinned MaxMind Country.mmdb database symlinked into ${runtimeDir}.";
     };
 
     configFile = lib.mkOption {
-      type = lib.types.path;
-      default = nixLib.relativeToRoot "secrets/shared/mihomo.sops.yaml";
-      defaultText = lib.literalExpression ''nixLib.relativeToRoot "secrets/shared/mihomo.sops.yaml"'';
-      description = "Path to the SOPS-encrypted mihomo YAML config file.";
+      type = lib.types.str;
+      description = "Runtime host path to the decrypted mihomo YAML config file (provisioned outside /nix/store).";
     };
 
     localBindAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
       description = "Loopback address bound by mihomo for host-local clients.";
+    };
+
+    podmanSubnet = lib.mkOption {
+      type = lib.types.str;
+      default = "10.89.28.0/24";
+      description = "CIDR subnet of the Podman proxy bridge associated with `podmanBindAddress`.";
     };
 
     podmanBindAddress = lib.mkOption {
@@ -198,14 +199,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    sops.secrets."mihomo/config.yaml" = {
-      sopsFile = cfg.configFile;
-      format = "yaml";
-      key = "";
-      mode = "0400";
-      restartUnits = [ "mihomo.service" ];
-    };
-
     environment.etc = lib.optionalAttrs (cfg.podmanBindAddress != null) {
       "sysctl.d/90-mihomo-nonlocal-bind.conf" = {
         replaceExisting = true;
@@ -221,20 +214,14 @@ in
       description = "Mihomo egress proxy";
       shipLogs = true;
       wantedBy = [ "system-manager.target" ];
-      after = [
-        "network-online.target"
-        "sops-install-secrets.service"
-      ];
-      wants = [
-        "network-online.target"
-        "sops-install-secrets.service"
-      ];
+      after = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
+      wants = [ "network-online.target" ] ++ config.runtimeFiles.readyUnits;
       serviceConfig = {
         Type = "simple";
         RuntimeDirectory = "mihomo";
         RuntimeDirectoryMode = "0700";
         ExecStartPre = "${prepareScript}";
-        ExecStart = "${lib.getExe cfg.package} -d /run/mihomo -f /run/mihomo/config.yaml";
+        ExecStart = "${lib.getExe cfg.package} -d ${runtimeDir} -f ${runtimeDir}/config.yaml";
         Restart = "always";
         RestartSec = "3s";
         LimitNOFILE = 120000;

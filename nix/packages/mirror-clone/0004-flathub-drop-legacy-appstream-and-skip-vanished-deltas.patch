@@ -1,0 +1,296 @@
+diff --git a/src/checksum_pipe.rs b/src/checksum_pipe.rs
+index 09f379d..c5719a9 100644
+--- a/src/checksum_pipe.rs
++++ b/src/checksum_pipe.rs
+@@ -73,6 +73,10 @@ where
+         self.source.incremental_delete_prefixes()
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        self.source.allow_missing_on_get(key)
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/flathub.rs b/src/flathub.rs
+index 915a200..b1fe0a6 100644
+--- a/src/flathub.rs
++++ b/src/flathub.rs
+@@ -700,10 +700,9 @@ fn select_commits_for_arch(
+ ) -> BTreeSet<String> {
+     let mut selected_refs = HashSet::new();
+ 
+-    for meta_ref in [format!("appstream2/{arch}"), format!("appstream/{arch}")] {
+-        if ref_map.contains_key(&meta_ref) {
+-            selected_refs.insert(meta_ref);
+-        }
++    let appstream2_ref = format!("appstream2/{arch}");
++    if ref_map.contains_key(&appstream2_ref) {
++        selected_refs.insert(appstream2_ref);
+     }
+ 
+     let gl_prefix = format!("runtime/org.freedesktop.Platform.GL.default/{arch}/");
+@@ -955,6 +954,10 @@ impl SnapshotStorage<SnapshotPath> for Flathub {
+         true
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        key.starts_with("deltas/") || key.starts_with("delta-indexes/")
++    }
++
+     fn info(&self) -> String {
+         format!("flathub, {:?}", self)
+     }
+@@ -1101,7 +1104,8 @@ mod tests {
+     fn test_parse_subsummary_and_select_commits() {
+         let app_csum = [0x11_u8; 32];
+         let rt_csum = [0x22_u8; 32];
+-        let appstream_csum = [0x33_u8; 32];
++        let appstream2_csum = [0x33_u8; 32];
++        let legacy_appstream_csum = [0x44_u8; 32];
+ 
+         let make_ref_entry = |ref_name: &str, csum: &[u8; 32], ini_opt: Option<&str>| -> Vec<u8> {
+             let asv = if let Some(ini) = ini_opt {
+@@ -1131,7 +1135,8 @@ mod tests {
+ 
+         let refs_array = encode_var_array(
+             &[
+-                make_ref_entry("appstream2/x86_64", &appstream_csum, None),
++                make_ref_entry("appstream/x86_64", &legacy_appstream_csum, None),
++                make_ref_entry("appstream2/x86_64", &appstream2_csum, None),
+                 make_ref_entry(
+                     "app/org.example.App/x86_64/stable",
+                     &app_csum,
+@@ -1147,7 +1152,7 @@ mod tests {
+         push_le_offset(&mut sub, refs_end, w);
+ 
+         let ref_map = parse_subsummary(&sub).unwrap();
+-        assert_eq!(ref_map.len(), 3);
++        assert_eq!(ref_map.len(), 4);
+         assert_eq!(
+             ref_map["app/org.example.App/x86_64/stable"]
+                 .runtime
+@@ -1158,7 +1163,24 @@ mod tests {
+         let commits = select_commits_for_arch(&ref_map, "x86_64", &["org.example.App".to_string()]);
+         assert!(commits.contains(&hex_encode(&app_csum)));
+         assert!(commits.contains(&hex_encode(&rt_csum)));
+-        assert!(commits.contains(&hex_encode(&appstream_csum)));
++        assert!(commits.contains(&hex_encode(&appstream2_csum)));
++        assert!(!commits.contains(&hex_encode(&legacy_appstream_csum)));
++    }
++
++    #[test]
++    fn test_allow_missing_on_get_only_for_static_deltas() {
++        let flathub = Flathub {
++            repo_base: "https://dl.flathub.org/repo".to_string(),
++            popular_api_url: "https://flathub.org/api/v2/collection/popular".to_string(),
++            top_packages_limit: 100,
++            arches: "x86_64".to_string(),
++            include_incremental_deltas: false,
++        };
++        assert!(flathub.allow_missing_on_get("deltas/rR/abc/0"));
++        assert!(flathub.allow_missing_on_get("deltas/rR/abc/superblock"));
++        assert!(flathub.allow_missing_on_get("delta-indexes/rR/abc.index"));
++        assert!(!flathub.allow_missing_on_get("objects/ad/1234.commit"));
++        assert!(!flathub.allow_missing_on_get("summaries/abc.gz"));
+     }
+ 
+     #[test]
+diff --git a/src/index_pipe.rs b/src/index_pipe.rs
+index baee979..534780b 100644
+--- a/src/index_pipe.rs
++++ b/src/index_pipe.rs
+@@ -233,6 +233,10 @@ where
+         self.source.incremental_delete_prefixes()
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        self.source.allow_missing_on_get(key)
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+@@ -267,6 +271,10 @@ where
+         self.source.incremental_delete_prefixes()
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        self.source.allow_missing_on_get(key)
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/simple_diff_transfer.rs b/src/simple_diff_transfer.rs
+index a6e5ee5..7a19625 100644
+--- a/src/simple_diff_transfer.rs
++++ b/src/simple_diff_transfer.rs
+@@ -342,6 +342,20 @@ where
+                         let source_object =
+                             match source.get_object(&snapshot, &source_mission).await {
+                                 Ok(source_object) => source_object,
++                                Err(Error::HTTPError(status))
++                                    if matches!(
++                                        status,
++                                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
++                                    ) && source.allow_missing_on_get(snapshot.key()) =>
++                                {
++                                    warn!(
++                                        target_mission.logger,
++                                        "skipping vanished upstream object {} ({})",
++                                        snapshot.key(),
++                                        status
++                                    );
++                                    return Ok(());
++                                }
+                                 Err(err) => {
+                                     warn!(
+                                         target_mission.logger,
+@@ -712,4 +726,113 @@ mod tests {
+         assert!(deleted.lock().unwrap().is_empty());
+         assert_eq!(*completed.lock().unwrap(), vec![false]);
+     }
++
++    struct VanishingSource {
++        keys: Vec<String>,
++        vanished: Vec<String>,
++        allow_prefix: &'static str,
++    }
++
++    #[async_trait]
++    impl SnapshotStorage<SnapshotPath> for VanishingSource {
++        async fn snapshot(
++            &mut self,
++            _mission: Mission,
++            _config: &SnapshotConfig,
++        ) -> Result<Vec<SnapshotPath>> {
++            Ok(self.keys.iter().cloned().map(SnapshotPath::new).collect())
++        }
++
++        fn is_partial_snapshot(&self) -> bool {
++            true
++        }
++
++        fn allow_missing_on_get(&self, key: &str) -> bool {
++            key.starts_with(self.allow_prefix)
++        }
++
++        fn info(&self) -> String {
++            "vanishing source".to_string()
++        }
++    }
++
++    #[async_trait]
++    impl SourceStorage<SnapshotPath, ()> for VanishingSource {
++        async fn get_object(&self, snapshot: &SnapshotPath, _mission: &Mission) -> Result<()> {
++            if self.vanished.iter().any(|k| k == snapshot.key()) {
++                Err(Error::HTTPError(reqwest::StatusCode::NOT_FOUND))
++            } else {
++                Ok(())
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn skips_vanished_404_only_when_allowed_by_source() {
++        unsafe { std::env::set_var("MIRROR_CLONE_SITE", "test.invalid") };
++
++        let put = Arc::new(Mutex::new(vec![]));
++        let transfer = SimpleDiffTransfer::new(
++            VanishingSource {
++                keys: vec!["deltas/aa/0".to_string(), "objects/bb/ok".to_string()],
++                vanished: vec!["deltas/aa/0".to_string()],
++                allow_prefix: "deltas/",
++            },
++            ScopedTarget {
++                existing: vec![],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: put.clone(),
++                deleted: Arc::new(Mutex::new(vec![])),
++            },
++            SimpleDiffTransferConfig {
++                progress: false,
++                concurrent_transfer: 2,
++                no_delete: true,
++                dry_run: false,
++                snapshot_config: SnapshotConfig {
++                    concurrent_resolve: 1,
++                },
++                print_plan: 0,
++                force_all: false,
++            },
++        );
++        transfer.transfer().await.unwrap();
++        assert_eq!(*put.lock().unwrap(), vec!["objects/bb/ok".to_string()]);
++
++        // A vanished object outside allow_prefix must still fail the transfer.
++        let transfer_fail = SimpleDiffTransfer::new(
++            VanishingSource {
++                keys: vec!["objects/bb/missing".to_string()],
++                vanished: vec!["objects/bb/missing".to_string()],
++                allow_prefix: "deltas/",
++            },
++            ScopedTarget {
++                existing: vec![],
++                full_snapshot_called: Arc::new(Mutex::new(false)),
++                queried_keys: Arc::new(Mutex::new(vec![])),
++                put: Arc::new(Mutex::new(vec![])),
++                deleted: Arc::new(Mutex::new(vec![])),
++            },
++            SimpleDiffTransferConfig {
++                progress: false,
++                concurrent_transfer: 2,
++                no_delete: true,
++                dry_run: false,
++                snapshot_config: SnapshotConfig {
++                    concurrent_resolve: 1,
++                },
++                print_plan: 0,
++                force_all: false,
++            },
++        );
++        assert!(matches!(
++            transfer_fail.transfer().await,
++            Err(Error::TransferError {
++                operation: "update",
++                failed: 1,
++                attempted: 1,
++            })
++        ));
++    }
+ }
+diff --git a/src/stream_pipe.rs b/src/stream_pipe.rs
+index 28189d9..4bd594b 100644
+--- a/src/stream_pipe.rs
++++ b/src/stream_pipe.rs
+@@ -595,6 +595,10 @@ where
+         self.source.incremental_delete_prefixes()
+     }
+ 
++    fn allow_missing_on_get(&self, key: &str) -> bool {
++        self.source.allow_missing_on_get(key)
++    }
++
+     async fn on_transfer_complete(&self, dry_run: bool) -> Result<()> {
+         self.source.on_transfer_complete(dry_run).await
+     }
+diff --git a/src/traits.rs b/src/traits.rs
+index ec1fdcd..79ee2e8 100644
+--- a/src/traits.rs
++++ b/src/traits.rs
+@@ -45,6 +45,12 @@ pub trait SnapshotStorage<SnapshotItem>: Send + Sync + 'static {
+         vec![]
+     }
+ 
++    /// Whether an object that vanishes upstream (HTTP 404/410) between snapshot
++    /// and download may be skipped without failing the transfer.
++    fn allow_missing_on_get(&self, _key: &str) -> bool {
++        false
++    }
++
+     /// Invoked after all planned updates (and deletions, if enabled) complete
+     /// with zero errors.
+     async fn on_transfer_complete(&self, _dry_run: bool) -> Result<()> {

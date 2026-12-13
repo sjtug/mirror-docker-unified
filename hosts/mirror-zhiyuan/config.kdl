@@ -1,0 +1,118 @@
+// Sisyphus v0.1.0 repository catalog for `mirror-zhiyuan` (KDL v2.0.0).
+//
+// Runtime daemon settings (log-level, scheduler, metrics, api, executor) live in
+// Nix-generated `/etc/sisyphus/runtime.kdl`; shared templates live in
+// `sisyphus/templates.kdl`.
+
+// === rsync-s3 (S3 rsync-fetcher + rsync-gateway) ===
+(rsync-s3)repo "msys2" interval="3h 20min 1s" source="rsync://repo.msys2.org/builds"
+(rsync-s3)repo "parrot" interval="3h" source="rsync://archive.parrotsec.org/parrot"
+(rsync-s3)repo "raspberrypi" interval="3h 1s" source="rsync://apt-repo.raspberrypi.org/archive"
+(rsync-s3)repo "raspbian" interval="3h 1s" source="rsync://mirrors6.tuna.tsinghua.edu.cn/raspbian/" {
+    serve no-redir-http=#true
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "almalinux" interval="3h 1min 43s" source="rsync://rsync.repo.almalinux.org/almalinux/"
+(rsync)repo "cpan" interval="1h" source="cpan-rsync.perl.org::CPAN"
+(rsync)repo "ctan" interval="1h 20min" source="rsync://rsync.dante.ctan.org/CTAN" {
+    serve no-redir-http=#true
+}
+(rsync)repo "ctex" interval="1h" source="rsync://mirrors6.tuna.tsinghua.edu.cn/ctex/"
+(rsync)repo "cygwin" interval="1h" source="cygwin.com::cygwin-ftp"
+(rsync)repo "emacs-elpa" interval="1h 23min 20s" source="rsync://mirrors6.tuna.tsinghua.edu.cn/elpa/"
+(rsync)repo "gentoo" interval="1h" source="rsync://rsync.gentoo.org/gentoo-portage/"
+(rsync)repo "gnu" interval="12h" source="rsync://mirrors6.tuna.tsinghua.edu.cn/gnu/"
+// Switch to rsync://archive.kali.org/kali-images/ after Kali opens rsync access for mirror-zhiyuan.
+(rsync)repo "kali-images" interval="6h" source="rsync://archive-4.kali.org/kali-images/" {
+    serve no-redir-http=#true
+}
+(rsync)repo "linuxliteos" interval="2h" source="rsync://repo.linuxliteos.com/repo" {
+    sync {
+        args "--exclude" "/isos/**/*.iso.torrent"
+    }
+}
+(rsync)repo "putty" interval="1h" source="rsync://rsync.chiark.greenend.org.uk/ftp/users/sgtatham/putty-website-mirror/"
+(rsync)repo "vim" interval="1h" source="rsync://ftp.ca.vim.org/vim"
+
+// === git-worktree & opam ===
+(git-worktree)repo "git/brew.git" interval="1h 5min 27s" source="https://github.com/Homebrew/brew.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/brew.git"
+    }
+}
+repo "git/opam-repository.git" {
+    sync script="/opt/mirror-workers/bin/opam" interval="1h 17min 3s" source="https://github.com/ocaml/opam-repository.git" path="/srv/mirror/git/opam-repository.git" timeout="2h" {
+        env push_url="https://git.sjtu.edu.cn/sjtug/opam-repository.git"
+    }
+    serve git
+}
+(git-worktree)repo "git/qemu.git" interval="1h 11min 40s" source="https://git.qemu.org/git/qemu.git" {
+    sync {
+        env push_url="https://git.sjtu.edu.cn/sjtug/qemu.git"
+    }
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+(rsync)repo "cran" interval="12h" source="cran-rsync@cran.r-project.org:" {
+    sync {
+        env ignore_vanish=#true rsync_transport="ssh"
+    }
+}
+
+// === specialized workers (ftpsync, ubuntu-debian-rsync, apt, ostree, s3-sync, crates.io-index) ===
+repo "fedora-ostree" {
+    sync script="/opt/mirror-workers/bin/ostree" interval="6h" source="https://d2uk5hbyrobdzx.cloudfront.net" path="/srv/mirror/fedora-ostree" timeout="6h" {
+        env \
+            ostree_arches="x86_64 aarch64" \
+            ostree_concurrency=8 \
+            ostree_depth=10 \
+            ostree_include_coreos=#true \
+            ostree_include_rawhide=#true \
+            ostree_keep_releases=3
+    }
+}
+repo "julia-releases" {
+    sync script="/opt/mirror-workers/bin/s3-sync" interval="2h 33min 20s" source="s3://julialang2/" path="/srv/mirror/julia-releases" timeout="4h" {
+        args {
+            - "--exclude" "*DO_NOT_UPLOAD_HERE"
+            - "--exclude" "bin/mac/extras/cctools_bundle.tar.gz"
+            - "--delete"
+        }
+    }
+}
+// Switch to rsync://archive.kali.org/kali/ after Kali opens rsync access for mirror-zhiyuan.
+repo "kali" {
+    sync script="/opt/mirror-workers/bin/ftpsync" interval="3h" source="rsync://archive-4.kali.org/kali/" path="/srv/mirror/kali" timeout="6h"
+    serve no-redir-http=#true
+}
+
+// === rsync (local filesystem rsync mirrors) ===
+// Password is public at https://mxlinux.org/wiki/rsyncserver/mirroring-mx-antix-linux/
+(rsync)repo "mx-isos" interval="12h 1min 41s" source="downstreamtestuser@rsync-mxlinux.org::MX-Linux/" {
+    sync {
+        env password="dstuPwd"
+    }
+}
+
+// === external mirror-intel endpoints ===
+(mirror-intel)repo "download.flutter.io" hidden=#true
+
+// === external HTTP redirects ===
+(redir)repo "google-fonts" hidden=#true target="https://fonts.googleapis.com" {
+    serve subdomain="google-fonts.mirrors.sjtug.sjtu.edu.cn"
+}
+(redir)repo "immortalwrt" target="https://mirrors.zju.edu.cn/immortalwrt/"
+(redir)repo "julia" hidden=#true target="https://mirrors.pku.edu.cn/julia/"
+(redir)repo "mongodb" target="{scheme}://mirror.nju.edu.cn/mongodb/"
+(redir)repo "omniflake" hidden=#true target="https://mirror.sjtu.edu.cn/omniflake" {
+    serve unified="disable"
+}
+
+// === MirrorZ metadata publisher ===
+(mirrorz)repo ".mirrorz"
+
+// === external static / umbrella directories ===
+(static)repo "CPAN" hidden=#true
+(static)repo "CRAN" hidden=#true
+(static)repo "CTAN" hidden=#true

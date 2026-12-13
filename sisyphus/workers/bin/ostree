@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export LC_ALL=C
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+
+UPSTREAM="${SISYPHUS_source:?SISYPHUS_source is required}"
+DEST="${SISYPHUS_path:?SISYPHUS_path is required}"
+DEPTH="${SISYPHUS_ostree_depth:-10}"
+KEEP_RELEASES="${SISYPHUS_ostree_keep_releases:-3}"
+ARCHES="${SISYPHUS_ostree_arches:-x86_64 aarch64}"
+INCLUDE_RAWHIDE="${SISYPHUS_ostree_include_rawhide:-1}"
+INCLUDE_COREOS="${SISYPHUS_ostree_include_coreos:-1}"
+CONCURRENCY="${SISYPHUS_ostree_concurrency:-8}"
+REF_RETRIES="${SISYPHUS_ostree_ref_retries:-3}"
+REF_TIMEOUT="${SISYPHUS_ostree_ref_timeout:-2h}"
+DISABLE_FSYNC="${SISYPHUS_ostree_disable_fsync:-1}"
+COMMIT_METADATA_ONLY="${SISYPHUS_ostree_commit_metadata_only:-0}"
+
+apply_http_proxy
+
+mkdir -p "$DEST"
+
+if [ ! -f "$DEST/config" ]; then
+  echo "Initializing archive-z2 OSTree repository at $DEST"
+  ostree --repo="$DEST" init --mode=archive-z2
+fi
+
+ostree --repo="$DEST" config set core.min-free-space-percent 2
+ostree --repo="$DEST" remote add --if-not-exists --no-gpg-verify origin "$UPSTREAM"
+ostree --repo="$DEST" config set 'remote "origin".url' "$UPSTREAM"
+ostree --repo="$DEST" config set 'remote "origin".gpg-verify' false
+
+fetch_remote_refs() {
+  local attempt
+  for attempt in 1 2 3; do
+    if ostree --repo="$DEST" remote refs origin; then
+      return 0
+    fi
+    echo "WARN: ostree remote refs failed (attempt $attempt/3)" >&2
+    sleep $((attempt * 5))
+  done
+  return 1
+}
+
+ALL_REFS_FILE="$(mktemp)"
+TARGET_REFS_FILE="$(mktemp)"
+cleanup() { rm -f "$ALL_REFS_FILE" "$TARGET_REFS_FILE"; }
+trap cleanup EXIT
+
+echo "Fetching upstream ref list from $UPSTREAM ..."
+fetch_remote_refs > "$ALL_REFS_FILE"
+
+PYTHONPATH="$WORKER_ROOT/python${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -m mirror_workers.ostree \
+  "$ALL_REFS_FILE" "$TARGET_REFS_FILE" \
+  "$KEEP_RELEASES" "$ARCHES" "$INCLUDE_RAWHIDE" "$INCLUDE_COREOS"
+
+mapfile -t TARGET_REFS < "$TARGET_REFS_FILE"
+TOTAL="${#TARGET_REFS[@]}"
+
+PULL_ARGS=(
+  --repo="$DEST"
+  pull
+  --mirror
+  --depth="$DEPTH"
+  --network-retries=5
+  --low-speed-limit-bytes=1000
+  --low-speed-time-seconds=60
+  --max-outstanding-fetcher-requests="$CONCURRENCY"
+)
+if is_truthy "$DISABLE_FSYNC"; then
+  PULL_ARGS+=(--disable-fsync)
+fi
+if is_truthy "$COMMIT_METADATA_ONLY"; then
+  PULL_ARGS+=(--commit-metadata-only)
+fi
+
+FAILED_REFS=()
+idx=0
+for ref in "${TARGET_REFS[@]}"; do
+  idx=$((idx + 1))
+  ok=0
+  for attempt in $(seq 1 "$REF_RETRIES"); do
+    echo "[$idx/$TOTAL] pulling $ref (depth=$DEPTH, attempt $attempt/$REF_RETRIES)"
+    if timeout "$REF_TIMEOUT" ostree "${PULL_ARGS[@]}" origin "$ref"; then
+      ok=1
+      break
+    fi
+    echo "WARN: pull failed for $ref (attempt $attempt/$REF_RETRIES)" >&2
+    if [ "$attempt" -lt "$REF_RETRIES" ]; then
+      sleep $((attempt * 10))
+    fi
+  done
+  if [ "$ok" -ne 1 ]; then
+    FAILED_REFS+=("$ref")
+  fi
+done
+
+if [ "${#FAILED_REFS[@]}" -eq 0 ]; then
+  declare -A TARGET_SET=()
+  for ref in "${TARGET_REFS[@]}"; do
+    TARGET_SET["$ref"]=1
+  done
+
+  while IFS= read -r local_ref; do
+    [ -z "$local_ref" ] && continue
+    if [[ "$local_ref" == *:* ]]; then
+      continue
+    fi
+    if [ -z "${TARGET_SET[$local_ref]+x}" ]; then
+      echo "Deleting expired local ref: $local_ref"
+      ostree --repo="$DEST" refs --delete "$local_ref"
+    fi
+  done < <(ostree --repo="$DEST" refs)
+
+  echo "Pruning unreachable objects and commits beyond depth=$DEPTH ..."
+  ostree --repo="$DEST" prune --refs-only --depth="$DEPTH"
+else
+  echo "WARN: ${#FAILED_REFS[@]} of $TOTAL refs failed; skipping ref deletion and prune" >&2
+fi
+
+echo "Updating repository summary ..."
+ostree --repo="$DEST" summary --update
+
+if [ "${#FAILED_REFS[@]}" -gt 0 ]; then
+  printf 'ERROR: failed refs:\n' >&2
+  printf '  - %s\n' "${FAILED_REFS[@]}" >&2
+  exit 1
+fi
+
+echo "OSTree sync complete ($TOTAL refs, depth=$DEPTH)."

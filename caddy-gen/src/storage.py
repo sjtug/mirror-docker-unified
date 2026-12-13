@@ -5,7 +5,7 @@ from __future__ import annotations
 import posixpath
 from typing import Any
 
-STORAGE_PATH_KEYS = ("path", "mirror_path", "apt_mirror_path", "tmp_path")
+STORAGE_PATH_KEYS = ("path", "apt_mirror_path", "tmp_path", "state_dir")
 LOCAL_SERVE_MODES = frozenset({"default", "git", "ignore"})
 
 
@@ -42,22 +42,10 @@ def _repo_serve_mode(repo: dict[str, Any]) -> str:
     return "default"
 
 
-def _repo_unified(repo: dict[str, Any]) -> str:
-    serve = repo.get("serve")
-    if isinstance(serve, dict):
-        return serve.get("unified") or ""
-    return ""
-
-
 def _repo_serve_path(repo: dict[str, Any]) -> Any:
     serve = repo.get("serve")
     if isinstance(serve, dict):
-        path = serve.get("path")
-        if path is not None:
-            return path
-    sync = repo.get("sync")
-    if isinstance(sync, dict):
-        return sync.get("path")
+        return serve.get("path")
     return None
 
 
@@ -68,7 +56,7 @@ def validate_config_storage_paths(
     base = normalize_dir(storage_container_dir)
     errors: list[str] = []
 
-    # Resolved TOML declared storage paths (includes unused defaults and presets).
+    # Resolved KDL declared storage paths (includes unused defaults and templates).
     declared_storage_paths = config.get("declared_storage_paths")
     if isinstance(declared_storage_paths, list):
         for entry in declared_storage_paths:
@@ -117,8 +105,6 @@ def local_repository_dirs(
     )
     dirs: set[str] = set()
     for repo in repos:
-        if _repo_unified(repo) == "disable":
-            continue
         serve_mode = _repo_serve_mode(repo)
         serve = repo.get("serve")
         explicit_serve_path = serve.get("path") if isinstance(serve, dict) else None

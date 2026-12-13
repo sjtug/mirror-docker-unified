@@ -1,14 +1,10 @@
 # system-manager host profile for `mirror-zhiyuan` (mirrors.sjtug.sjtu.edu.cn).
-{
-  config,
-  self,
-  ...
-}:
+{ self, ... }:
 {
   imports = [
     self.systemManagerModules.common
     self.systemManagerModules.mirror-host
-    ../_full-mirror.nix
+    ../_fleet/full-mirror.nix
   ];
 
   # Host runs Fedora Linux 44; system-manager defaults to nixos/ubuntu/debian only.
@@ -19,20 +15,10 @@
   # sudo/SSH PATH (see numtide/system-manager#541, PR #576, Red Hat Bugzilla #2547203).
   environment.etc."environment.d/10-system-manager.conf".enable = false;
 
-  # Stop journald from duplicating high-volume Podman container logs into
-  # rsyslog (/var/log/messages) and cap on-disk journal usage.
-  environment.etc."systemd/journald.conf.d/10-mirror-limits.conf".text = ''
-    [Journal]
-    ForwardToSyslog=no
-    SystemMaxUse=2G
-  '';
-
   services.mihomo.enable = true;
 
   mirror = {
     enable = true;
-    site = "zhiyuan";
-    domain = "mirrors.sjtug.sjtu.edu.cn";
 
     storage.hostDir = "/mnt/data12T";
 
@@ -54,28 +40,12 @@
       ];
     };
 
-    caddy = {
-      memoryMax = "30G";
-      plugins = {
-        waf.enable = true;
-        bandwidthQuota.enable = true;
-        cerberus = {
-          enable = true;
-          difficulty = 14;
-        };
-      };
-    };
+    caddy.memoryMax = "30G";
 
-    sisyphus = {
-      configFile = ./config.toml;
-      # Aggregate memory limit on sisyphus-sync.slice intentionally omitted by default:
-      # per-job rlimit_mem and the admission controller manage capacity.
-    };
+    kaliPush.enable = true;
 
     postgres = {
       configFile = ./postgresql.conf;
-      # Store PostgreSQL on /var/lib/mirror (separate disk array from /mnt/data12T).
-      dataDir = "${config.mirror.dataDir}/postgres-data";
       memoryMax = "10G";
     };
 
@@ -89,11 +59,14 @@
       };
     };
 
-    mirrorIntel.memoryMax = "10G";
-
-    collectors = {
-      enable = true;
-      iscsiEnable = false;
+    mirrorIntel = {
+      # cgroup v2 charges tmpfs shmem pages to mirror-intel.service; keep 4G
+      # app headroom above the 16G scratch tmpfs (host has 46 GiB RAM).
+      memoryMax = "20G";
+      cacheTmpfs = {
+        enable = true;
+        size = "16G";
+      };
     };
   };
 }

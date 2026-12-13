@@ -1,14 +1,14 @@
 # mirror-intel intelligent cache/redirect service container image.
+# Site-specific Rocket.toml and omniflake-whitelist.txt are generated and
+# bind-mounted at runtime by `nix/modules/mirror-host/mirror-intel.nix`.
 {
   pkgs,
   lib,
-  nixLib,
   mirrorPkgs,
   containerLib,
   ...
 }:
 let
-  inherit (nixLib) relativeToRoot;
   inherit (containerLib)
     buildImage
     caCertificates
@@ -22,7 +22,6 @@ let
   app = pkgs.runCommand "mirror-intel-app" { } ''
     mkdir -p $out/app
     ln -s ${lib.getExe mirrorPkgs.mirror-intel} $out/app/mirror-intel
-    cp ${relativeToRoot "mirror-intel/Rocket.toml"} $out/app/Rocket.toml
   '';
 in
 buildImage {

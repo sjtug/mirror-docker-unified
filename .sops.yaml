@@ -7,60 +7,53 @@ keys:
   - &age_ftp ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGl8copBMHEwSic2oFGkNzKpme9FSfGAxG+bNGgcdIvA
   - &age_g_storage ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF+qSGGWUP03xS6iwFXnK3Z1N6gez+pfexZ30/IYaODC
 
+# RBAC key lists referenced by creation_rules below.
+roles:
+  maintainer: &role_maintainer
+    - *pgp_comonad
+  mirror_host: &role_mirror_host
+    - *age_siyuan
+    - *age_zhiyuan
+    - *age_ftp
+  monitor_host: &role_monitor_host
+    - *age_g_storage
+  all_hosts: &role_all_hosts
+    - *age_siyuan
+    - *age_zhiyuan
+    - *age_ftp
+    - *age_g_storage
+
 creation_rules:
   # Per-host runtime secrets (maintainer PGP + that host's SSH host key only).
   - path_regex: ^hosts/mirror-siyuan/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
+    pgp: *role_maintainer
     age:
       - *age_siyuan
 
   - path_regex: ^hosts/mirror-zhiyuan/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
+    pgp: *role_maintainer
     age:
       - *age_zhiyuan
 
   - path_regex: ^hosts/mirror-ftp/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
+    pgp: *role_maintainer
     age:
       - *age_ftp
 
   - path_regex: ^hosts/g-storage/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
-    age:
-      - *age_g_storage
+    pgp: *role_maintainer
+    age: *role_monitor_host
 
-  # Shared runtime secrets for all managed hosts (mirror-siyuan + mirror-zhiyuan + mirror-ftp + g-storage).
+  # Shared runtime secrets for all managed hosts (mirror-host + monitor-host).
   - path_regex: ^secrets/shared/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
-    age:
-      - *age_siyuan
-      - *age_zhiyuan
-      - *age_ftp
-      - *age_g_storage
+    pgp: *role_maintainer
+    age: *role_all_hosts
 
-  # Log-shipper endpoint shared across all mirror hosts (including mirror-ftp).
-  - path_regex: ^secrets/mirrors/log-shipper\.sops\.yaml$
-    pgp:
-      - *pgp_comonad
-    age:
-      - *age_siyuan
-      - *age_zhiyuan
-      - *age_ftp
-
-  # Shared runtime secrets for S3/Git mirror hosts (mirror-siyuan + mirror-zhiyuan).
+  # Shared runtime secrets for mirror hosts (mirror-siyuan + mirror-zhiyuan + mirror-ftp).
   - path_regex: ^secrets/mirrors/.+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
-    age:
-      - *age_siyuan
-      - *age_zhiyuan
+    pgp: *role_maintainer
+    age: *role_mirror_host
 
   # Maintainer / workstation-only secrets.
   - path_regex: ^secrets/[^/]+\.sops(\.[^/]+)?$
-    pgp:
-      - *pgp_comonad
+    pgp: *role_maintainer

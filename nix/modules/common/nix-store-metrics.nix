@@ -9,22 +9,6 @@
 let
   cfg = config.services.nixStoreMetrics;
 
-  defaultHostLabel =
-    if config.mirror.enable or false then
-      "mirror-${config.mirror.site}"
-    else if config.monitor.gStorage.enable or false then
-      "g-storage"
-    else
-      "unknown";
-
-  defaultTextfileDir =
-    if config.mirror.enable or false then
-      config.mirror.collectors.textfileDir
-    else if config.monitor.gStorage.enable or false then
-      config.monitor.gStorage.textfileCollectorDir
-    else
-      "/var/lib/node_exporter/textfile_collector";
-
   collectorScript = pkgs.writeShellApplication {
     name = "nix-store-size-collector";
     runtimeInputs = [
@@ -177,19 +161,14 @@ in
 
     hostLabel = lib.mkOption {
       type = lib.types.str;
-      default = defaultHostLabel;
-      defaultText = lib.literalExpression ''
-        "mirror-<site>" on mirror hosts, "g-storage" on monitor host
-      '';
+      default = "unknown";
       description = "Prometheus `host` label emitted on nix_store_* metrics.";
     };
 
     textfileDir = lib.mkOption {
       type = lib.types.str;
-      default = defaultTextfileDir;
-      defaultText = lib.literalExpression ''
-        config.mirror.collectors.textfileDir on mirror hosts, config.monitor.gStorage.textfileCollectorDir on g-storage
-      '';
+      default = config.services.nodeExporter.textfileDir;
+      defaultText = lib.literalExpression "config.services.nodeExporter.textfileDir";
       description = "Host directory where node_exporter reads textfile collector .prom files.";
     };
 
@@ -211,6 +190,13 @@ in
       description = "Worker thread count passed to diskus.";
     };
 
+    serviceName = lib.mkOption {
+      type = lib.types.str;
+      readOnly = true;
+      default = "nix-store-size-textfile.service";
+      description = "Systemd service unit name invoked to refresh nix_store_* metrics.";
+    };
+
     collectorScript = lib.mkOption {
       type = lib.types.package;
       readOnly = true;
@@ -227,9 +213,9 @@ in
       }
     ];
 
-    systemd.tmpfiles.rules = [
-      "d ${cfg.textfileDir} 0755 root root -"
-    ];
+    systemd.tmpfiles.rules = lib.optional (
+      !config.services.nodeExporter.enable || cfg.textfileDir != config.services.nodeExporter.textfileDir
+    ) "d ${cfg.textfileDir} 0755 root root -";
 
     systemd.services.nix-store-size-textfile = {
       description = "Collect ${cfg.storeDir} size metrics for node_exporter (${cfg.hostLabel})";

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+WORKER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/common.bash
+source "$WORKER_ROOT/lib/common.bash"
+# shellcheck source=../lib/rsync.bash
+source "$WORKER_ROOT/lib/rsync.bash"
+
+dest="${SISYPHUS_path:?SISYPHUS_path is required}"
+src="${SISYPHUS_source:?SISYPHUS_source is required}"
+
+mkdir -p "$dest"
+
+if [ -n "${SISYPHUS_rsync_cred_file:-}" ]; then
+  load_dotenv_file "$SISYPHUS_rsync_cred_file"
+fi
+
+if [ -n "${SISYPHUS_rsync_password_env:-}" ]; then
+  pw_var="$SISYPHUS_rsync_password_env"
+  export RSYNC_PASSWORD="${!pw_var:?$pw_var is required}"
+elif [ -n "${SISYPHUS_password:-}" ]; then
+  export RSYNC_PASSWORD="$SISYPHUS_password"
+fi
+
+if [ -n "${SISYPHUS_rsync_source_user_env:-}" ]; then
+  user_var="$SISYPHUS_rsync_source_user_env"
+  src="${!user_var:?$user_var is required}@${src}"
+fi
+
+apply_rsync_proxy
+
+base_args=()
+if [ "${SISYPHUS_rsync_transport:-}" = "ssh" ]; then
+  # OpenSSH reads ~/.ssh from passwd rather than $HOME (container root uses /var/empty).
+  # Use reviewed container /root/.ssh/config and /root/.ssh/known_hosts.
+  export RSYNC_RSH="ssh -F /root/.ssh/config -o UserKnownHostsFile=/root/.ssh/known_hosts -o BatchMode=yes"
+fi
+
+if ! is_truthy "${SISYPHUS_rsync_custom_flags:-}"; then
+  base_args+=(
+    -aHvh --no-o --no-g --stats
+    --delete --delete-delay --safe-links
+    --exclude '.~tmp~'
+    --partial-dir=.rsync-partial
+    --timeout=600
+  )
+  if [ "${SISYPHUS_rsync_transport:-}" != "ssh" ]; then
+    base_args+=(--contimeout=60)
+  fi
+fi
+
+if [ -n "${SISYPHUS_rsync_filter_file:-}" ]; then
+  if [ ! -r "$SISYPHUS_rsync_filter_file" ]; then
+    echo "rsync: filter file not readable: $SISYPHUS_rsync_filter_file" >&2
+    exit 1
+  fi
+  base_args+=(--filter="merge $SISYPHUS_rsync_filter_file")
+fi
+
+retcode=0
+run_rsync_once "$src" "$dest" "${base_args[@]}" "$@" || retcode=$?
+chmod 755 "$dest"
+exit "$retcode"

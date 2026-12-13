@@ -21,6 +21,11 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-XlhkxQdVJiu2YHDvAp1n/ZsNrbjKxo9IEmY4O/+xXmk=";
   };
 
+  patches = [
+    ./0001-omniflake-tarball-mirror.patch
+    ./0002-flutter-unified-routes-and-ondemand-cache.patch
+  ];
+
   cargoHash = "sha256-VHU5pPGiHj9Fg8ndAEKjcZ8FAe2Qa5CJki5iycBlvUk=";
 
   nativeBuildInputs = [ pkg-config ];
