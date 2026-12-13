@@ -408,16 +408,16 @@
     "sisyphus-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796010494,
-        "narHash": "sha256-zle+jAVQrplTe0WQda+P/BUSw0JBD+GS7PO6tuiMVeI=",
-        "ref": "refs/tags/v0.0.4",
-        "rev": "3e982bfba867ce53eaf5a2b2c5b62a8870df1e30",
-        "revCount": 5,
+        "lastModified": 1797184990,
+        "narHash": "sha256-X4Sz3cgTulOUJuQ0UEK43Jpg9i8byHEdKTI+UiGQJpA=",
+        "ref": "refs/heads/kdl-v0.1",
+        "rev": "5d7a63ee63a48ef2a9f0c8731cc650053b1671fa",
+        "revCount": 13,
         "type": "git",
         "url": "https://git.a-stable.com/SJTUG/sisyphus.git"
       },
       "original": {
-        "ref": "refs/tags/v0.0.4",
+        "ref": "refs/heads/kdl-v0.1",
         "type": "git",
         "url": "https://git.a-stable.com/SJTUG/sisyphus.git"
       }

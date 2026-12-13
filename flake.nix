@@ -71,7 +71,7 @@
     };
 
     sisyphus-src = {
-      url = "git+https://git.a-stable.com/SJTUG/sisyphus.git?ref=refs/tags/v0.0.4";
+      url = "git+https://git.a-stable.com/SJTUG/sisyphus.git?ref=refs/heads/kdl-v0.1";
       flake = false;
     };
   };
