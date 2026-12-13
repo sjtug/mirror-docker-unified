@@ -58,7 +58,7 @@ help:
 > Validation & formatting:
 >   make check                  Run `nix flake check`
 >   make build-systems          Build all systemConfigs + generators
->   make g-storage-check        Build g-storage profile
+>   make g-storage-check        Validate monitoring configs and build g-storage
 >   make vector-check           Validate edge Vector config & contract tests
 >   make format                 Format repository with `nix fmt`
 >
@@ -90,7 +90,9 @@ build-systems:
 >   | nix build $(NIX_FLAGS) --no-link --stdin .\#caddy-gen .\#gateway-gen
 
 g-storage-check:
-> ./hosts/g-storage/scripts/check-configs.sh
+> nix build $(NIX_FLAGS) --no-link \
+>   .\#checks.x86_64-linux.g-storage-configs \
+>   .\#systemConfigs.g-storage
 
 vector-check:
 > ./vector/check.sh

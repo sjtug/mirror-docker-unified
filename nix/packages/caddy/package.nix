@@ -16,7 +16,7 @@ in
     "github.com/sjtug/cerberus@${cerberusVersion}"
     "github.com/fabriziosalmi/caddy-waf=github.com/sjtug/caddy-waf@${caddyWafVersion}"
   ];
-  hash = "sha256-qKCQitbJaE2yzJJ6erDQvJ70e8cJ5zco7pK7iprk/3w=";
+  hash = "sha256-pPQ7/O5zGVaq/vMjETxg9z3ql6Lo5oL4QlTrfmWd5aY=";
 }).overrideAttrs
   (old: {
     passthru = (old.passthru or { }) // {
